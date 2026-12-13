@@ -1,0 +1,447 @@
+# hearthctl — design
+
+A single Go binary for keeping a bare-metal / home-lab host (Raspberry Pi first)
+in its desired state. Each feature is a **controller**, modelled on the Kubernetes
+controller-manager: desired state in a spec, observed state in a status,
+a level-based idempotent `Reconcile` that converges them, triggered by events
+**and** periodic resync, with backoff on failure.
+
+First controller: **ddns** (keep Cloudflare DNS records pointed at this host's
+public IP). Next: **backups**. Features are opt-in; a disabled controller costs nothing.
+
+## Goals / non-goals
+
+- Safe by default: never delete external resources; never write unvalidated data;
+  dry-run everywhere; least-privilege credentials.
+- Self-healing: crashes → systemd restart; hung loop → systemd watchdog kill;
+  failing source → restarted with backoff; failing reconcile → exponential backoff
+  (honouring a server `Retry-After`, max 1h) + periodic resync; the watchdog uses
+  monotonic time only (immune to clock steps); bad config reload → keep last good config.
+- **AI-agent ready**: every command supports `--json`, never prompts when
+  `--json` / `--yes` / non-TTY, stable error codes + exit codes, actionable
+  `hint`s, and `hearthctl schema --json` describes the whole CLI.
+- No network listener. Local control API on a Unix socket; remote = SSH.
+- Non-goal: multi-host orchestration (that is lsvbot's job, if ever).
+
+## Binary and processes
+
+```
+hearthctl daemon        # controller manager, run by systemd (Type=notify, watchdog)
+hearthctl <command>     # CLI, talks to daemon over Unix socket, edits config file
+hearthctl ui            # TUI (Bubble Tea), a client of the same API + config
+```
+
+## Layout and package ownership
+
+| Path | Contents |
+|---|---|
+| `cmd/hearthctl/main.go` | calls `cli.Execute()`; blank-imports controllers to register them |
+| `internal/runtime` | `types.go` (contract, frozen), `manager.go`, `workqueue.go`, `sources.go` (ticker, manual), `status.go` (StatusRecorder impl + persistence + event ring) |
+| `internal/runtime/netlinksrc` | Linux netlink source (addr + route changes, debounced); stub on non-linux |
+| `internal/config` | `types.go` (contract, frozen), `load.go` (Load/Save atomic/Validate/Default), `edit.go` (node-level `Update`/`Doc`, comment-preserving; `WriteValidated` for whole-file writes), `lock_unix.go` (flock on `<config>.lock`), `watch.go` (fsnotify, debounced, handles editor rename-replace) |
+| `internal/secrets` | `store.go` (contract, frozen), `file.go` (FileStore with $CREDENTIALS_DIRECTORY fallback) |
+| `internal/systemd` | `notify.go`: sd_notify (READY=1 sent only by the daemon once the API socket listens; the manager sends STATUS=, WATCHDOG=1, STOPPING=1) over $NOTIFY_SOCKET, watchdog interval from $WATCHDOG_USEC; hand-written, no dep |
+| `internal/api` | `types.go` (contract, frozen), `server.go`, `client.go` |
+| `internal/cli` | cobra commands, output helpers (`--json`/table), exit codes, `schema` |
+| `internal/tui` | Bubble Tea app |
+| `internal/providers/cloudflare` | raw net/http Cloudflare API v4 client |
+| `internal/controllers/ddns` | ddns controller, IP observation, CLI subcommands registration helper |
+| `deploy/systemd/hearthctl.service`, `scripts/install.sh`, `Makefile`, `README.md`, `AGENTS.md` | packaging/docs |
+
+Dependencies are pinned in go.mod (cobra, yaml.v3, fsnotify, bubbletea/bubbles/lipgloss,
+vishvananda/netlink, x/term). **Do not add dependencies** without the integrator's OK.
+Use `log/slog` for logging; stdlib `net/http` for HTTP.
+
+## Runtime (controller manager)
+
+- `Manager` owns: config (current good copy), one worker goroutine per enabled
+  controller, its work queue, its sources, and its StatusRecorder.
+- Work queue (per controller): dedupes pending keys; a key is never processed
+  concurrently with itself; `AddAfter` for delayed requeue; per-key exponential
+  backoff on error (base 5s, factor 2, max 10m, ±20% jitter), reset on success;
+  rate limit ≥ 1s between reconciles of the same key.
+- After a successful reconcile: requeue after `Result.RequeueAfter` or
+  `ResyncInterval()`. After an error: requeue with backoff, increment
+  `ConsecutiveFailures`, set Degraded condition, Phase=Degraded (≥1 failure)
+  or Failed (≥5 failures). Reconcile gets a timeout context (2m).
+- `Request.Reason` ("start", "resync", "retry", "config", "manual", "secret", "check", ...):
+  Reconcile must not branch on it for correctness; it may use it to choose how much
+  (cost) to verify.
+- Events: when a controller records its own Warning event during a reconcile that then
+  fails, the manager does not add its generic `ReconcileFailed` Warning (same text,
+  different reason). Without a controller Warning it still does; crossing into Failed
+  always emits `Failed`.
+- Panics in Reconcile or Sources are recovered, logged with stack, treated as errors.
+- Sources: manager always adds `resync` ticker + `manual` (API trigger) + `config`
+  (enqueue when this controller's spec changed). Controller adds its own
+  (ddns: netlink). Source errors → restart with backoff; never crash the daemon.
+- Config reload (fsnotify, debounced 500ms, or `POST /v1/reload`): parse+validate;
+  on error keep previous config and expose `Health.ConfigError`. Diff: start newly
+  enabled controllers, stop disabled ones (cancel ctx, wait), call `Configure` on
+  changed specs then enqueue. The manager reconciling its own controller set is
+  itself level-based.
+- Status persisted (atomic write) to `<state>/status.json` on change (debounced),
+  loaded at start so `status` is meaningful right after restart. To spare SD
+  cards, a change of only the reconcile timestamps (`lastReconcileTime`,
+  `lastSuccessTime`, `nextReconcileTime`) or of volatile details (a controller's
+  details may implement `runtime.StableDetailer`; ddns drops `observedAt`,
+  `lastFullVerify` and `fastPath`) does not cause a write; the final flush at
+  shutdown writes them. An idle, in-sync daemon writes nothing. Events: ring
+  buffer of 200, also logged.
+- Watchdog: a supervisor goroutine pings `WATCHDOG=1` only while the manager's
+  main loop and every worker are responsive (each worker heartbeats; a worker
+  stuck in Reconcile past its timeout+grace makes the daemon stop pinging →
+  systemd restarts it). `STATUS=` line summarises e.g. "2 controllers, ddns Ready".
+- Shutdown on SIGINT/SIGTERM: `STOPPING=1`, stop accepting API, cancel controllers,
+  wait ≤10s, flush status.
+
+## Config
+
+`/etc/hearthctl/config.yaml` (see `internal/config/types.go`). CLI writes it
+atomically (temp+fsync+rename, preserve mode 0640) and validates the spec via
+the controller's `Configure` before saving (build controller with no-op deps).
+Example:
+
+```yaml
+apiVersion: hearthctl/v1
+daemon:
+  logLevel: info
+controllers:
+  ddns:
+    enabled: true
+    spec:
+      interval: 5m
+      ipv4: true
+      ipv6: false
+      records:
+        - zone: example.com
+          name: home.example.com
+          type: A            # A | AAAA (if omitted: A when ipv4, AAAA when ipv6 -> one entry each)
+          proxied: false     # only applied when creating
+          ttl: 0             # 0 = keep existing / auto(1) on create
+          create: false      # create record if missing; default false (safe)
+      sources:               # optional; defaults below
+        ipv4: [https://api4.ipify.org, https://ipv4.icanhazip.com, https://v4.ident.me, cloudflare-trace]
+        ipv6: [https://api6.ipify.org, https://ipv6.icanhazip.com, https://v6.ident.me, cloudflare-trace]
+        quorum: 2            # min agreeing sources
+      ipv6Interface: ""      # optional: take global IPv6 from this iface instead of HTTP (Linux: skips temporary/deprecated/tentative addrs, prefers longest preferred lifetime)
+```
+
+## ddns controller
+
+Reconcile (key = DefaultKey; one pass handles all records):
+1. **Observe desired IP** per family: query sources concurrently (timeout 5s each,
+   body limit 256B, must parse with `netip.ParseAddr`, family must match). Pick the
+   value reported by ≥ quorum sources; if no quorum → error `NoIPQuorum` (do not
+   touch DNS). `cloudflare-trace` = GET https://1.1.1.1/cdn-cgi/trace (v4) /
+   https://[2606:4700:4700::1111]/cdn-cgi/trace (v6), parse `ip=` line.
+   Reject non-global addresses: private, loopback, link-local, multicast,
+   unspecified, CGNAT 100.64.0.0/10, 192.0.0.0/24, documentation ranges,
+   198.18.0.0/15, 240.0.0.0/4, ULA fc00::/7, 64:ff9b::/96 → error `NonPublicIP`
+   with hint mentioning CGNAT / Cloudflare Tunnel.
+2. **Observe actual**: for each record, resolve zone ID by name (cache in status
+   details + `<StateDir>/cache.json`; invalidate on 404/401/403) and list records by
+   name+type. Only `active` zones count: none → `ZoneNotFound`; more than one
+   active zone with that name → `AmbiguousZone` (no writes). 0 records found → create if `create: true` else condition `RecordMissing`.
+   >1 found → refuse (`AmbiguousRecord`), never pick one.
+3. **Converge**: if content differs → PATCH content only (do not touch proxied/ttl
+   unless creating). Then GET again and verify. DryRun → only report "would update"; pending writes leave the controller Ready (reason DryRun, "N of M records would change"), so `ddns check` exits 0 and lists them.
+4. Status details: per record {name, type, zone, recordId, current, desired,
+   inSync, lastChanged, lastError}; observed IPs with which sources agreed.
+   Events on change: Normal "Updated home.example.com A 1.2.3.4 -> 5.6.7.8".
+   Conditions: Ready (all in sync), plus Degraded with reason.
+5. Errors: Cloudflare 429/5xx → retryable error (backoff); 401/403 → condition
+   reason `AuthFailed`, hint `hearthctl auth cloudflare`. A token-wide failure (HTTP 401, Cloudflare code 1000/6111/9103/9106) aborts the pass and marks the remaining records AuthFailed; a permission error (403, code 10000/9109) is treated as scoped to that record's zone: the records of that zone are marked AuthFailed and the records of other zones are still reconciled (the Ready/Degraded condition still reports AuthFailed); missing token → `NoCredentials`.
+- Sources: netlink addr/route changes (debounced 3s) + resync `interval` (default 5m,
+  min 1m). Netlink sees LAN-side changes (DHCP renew, PPP up, link flap), not the
+  router's WAN change → that is what periodic resync is for.
+- Cloudflare calls: ≤ 1 GET+list per record per reconcile; if IP unchanged since last
+  successful verify and last verify < 1h ago, skip the API reads (cheap fast path),
+  but always do a full verify at least hourly (drift from manual edits). The fast path
+  is skipped when `Request.Reason` is `manual` (`controller reconcile`, API trigger) or
+  `config` (spec changed): a human who edited DNS by hand and then reconciles must see
+  the truth. The manager passes `manual` for `Trigger` and re-queues the next run with
+  `resync` (never carrying `manual`/`config` forward); when requests coalesce in the work
+  queue, `manual` beats `config` beats the rest.
+
+## Cloudflare provider + auth
+
+- Zone discovery: `GET /v1/providers/cloudflare/zones` (daemon reads the stored token and
+  calls `ListZones`) returns `[{id,name,status}]`. No token: `not_found`, hint
+  `hearthctl auth cloudflare`. Cloudflare rejects the token: `permission_denied`, same
+  hint. `ddns add-record <fqdn>` without `--zone` picks the longest zone name that is a
+  label-aligned suffix of the fqdn (case-insensitive, trailing dot ignored;
+  `ddns.MatchZone`); an already-managed record keeps its zone without a lookup. With the
+  daemon down it lists zones directly when running as root with a readable token,
+  otherwise fails `unavailable`. No match: `invalid_argument` listing the zones. The TUI
+  add form pre-fills the zone the same way, asynchronously, and never guesses.
+
+- `internal/providers/cloudflare`: `Client{token}` with context-aware methods:
+  `VerifyToken`, `ListZones`, `ZoneIDByName`, `ListDNSRecords(zoneID, name, type)`,
+  `CreateDNSRecord`, `PatchDNSRecordContent`, `GetDNSRecord`. Typed `*APIError`
+  {StatusCode, Code, Message} with `Retryable()` and `IsAuth()`. Respect
+  `Retry-After`. Never log the token. Base URL overridable for tests (httptest).
+- `hearthctl auth cloudflare` flows (store in secrets as `cloudflare-token`):
+  1. `--token-stdin` (agent/automation path) or interactive hidden prompt (x/term).
+  2. Interactive guided: print the dashboard URL prefilled with the
+     template (Zone:Read + DNS:Edit, name "hearthctl-<hostname>"):
+     `https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=[{"key":"zone","type":"read"},{"key":"dns","type":"edit"}]&name=hearthctl-<host>`
+     (URL-encoded), then hidden prompt.
+  3. `--via-cf-cli`: if `cf` (Cloudflare's official CLI) is on PATH and logged in
+     (`cf auth whoami`), create a scoped token with
+     `cf user tokens create --name hearthctl-<host> --policies <json>` restricted to
+     the zones given by `--zone` (resolve permission group IDs via
+     `cf user tokens permission-groups` for "DNS Write" and "Zone Read"), parse the
+     token value from its JSON output, then store it. Useful on a workstation; on a
+     Pi without `cf`, mint the token on a workstation and pipe it over SSH:
+     `cf user tokens create ... | jq -r .value | ssh pi sudo hearthctl auth cloudflare --token-stdin`.
+  Always verify (`GET /user/tokens/verify` must be "active") and list accessible
+  zones before storing; refuse to store an invalid token. `hearthctl auth status`
+  shows {provider, stored, source, verified, zones} — never the token.
+  `hearthctl auth remove cloudflare`.
+
+## CLI surface
+
+Global flags: `--json`, `--config`, `--socket`, `--yes` (assume yes / non-interactive),
+`--log-level`. Output: human table by default; with `--json` exactly one JSON
+document on stdout (success: the object; failure: `{"error":{code,message,hint}}`),
+logs only on stderr. Exit codes: 0 ok, 1 internal, 2 invalid argument/usage,
+3 not found, 4 unavailable (daemon down), 5 permission denied, 6 timeout,
+7 not ready (`status --check`, `status --wait-ready <dur>` timing out, `ddns check` not in sync).
+
+```
+hearthctl version
+hearthctl schema                                 # machine-readable command tree (always JSON)
+hearthctl daemon [--dry-run]
+hearthctl status [--check] [--wait-ready 2m]    # health + all controllers; --check → exit 7 unless all Ready
+hearthctl controller list
+hearthctl controller enable <name> [--dry-run]   # edits config; daemon reloads via fsnotify
+hearthctl controller disable <name>
+hearthctl controller describe <name>             # status + conditions + details + recent events
+hearthctl controller reconcile <name> [--wait 30s]
+hearthctl events [--controller ddns] [--limit 50]
+hearthctl config path | show | validate | init   # init writes a commented default config
+hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]...
+hearthctl auth status
+hearthctl auth remove cloudflare
+hearthctl ddns add-record <fqdn> [--zone <zone>] [--type A|AAAA] [--create] [--proxied]   # zone discovered when omitted
+hearthctl ddns remove-record <fqdn> [--type A]   # stops managing; never deletes in Cloudflare
+hearthctl ddns set --interval 5m --ipv4=true --ipv6=false --quorum 2
+hearthctl ddns check                             # one-shot, in-process, dry-run reconcile; works without daemon
+hearthctl ui
+```
+
+Config edits (CLI and TUI) go through `config.Update(path, fn)` (the whole read, edit, validate, rename cycle runs under an exclusive `flock` on `<config>.lock`, created 0660 `O_NOFOLLOW` with the config's group, so concurrent edits from several processes all land; `config init --force` goes through `config.WriteValidated`, same lock and same mode/group rules): the file is parsed as a
+`yaml.Node` tree, `fn` mutates it through `Doc` helpers (`SetControllerEnabled`,
+`SetControllerDryRun`, `ControllerSpec`, `SeedSpec`, `SetPath`), the result must decode
+(unknown fields rejected) and validate, then it is saved atomically with `Save`'s
+ownership/mode rules. Comments and key order from `config init` survive; blank lines do
+not (yaml.v3). An edit that changes nothing does not rewrite the file.
+
+Commands that only edit config work without the daemon. Commands that need the
+daemon fail with code `unavailable` and hint `sudo systemctl start hearthctl`.
+`ddns check` builds the controller in-process with DryRun=true (great for agents
+and for first-time setup).
+
+## TUI (`hearthctl ui`)
+
+Screens: Dashboard (health, controllers with phase badges, auto-refresh 2s) →
+Controller detail (conditions, details, events; actions: reconcile now, enable/
+disable, toggle dry-run) → DDNS records editor (add/remove record) → Auth
+(Cloudflare: status, guided token entry with masked input + verify). Works when
+the daemon is down (shows banner, config editing still works). Keys shown in a
+footer; `?` help; `q` quit.
+
+## systemd
+
+`Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, `Restart=always`, `RestartSec=5`,
+`StartLimitIntervalSec=0`, `RuntimeDirectory=hearthctl` (socket), `StateDirectory=hearthctl`,
+hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
+`ProtectHome=read-only`, `PrivateTmp`, `ProtectKernelTunables/Modules`,
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `MemoryMax=128M`.
+Runs as root with `Group=hearthctl` (so /run/hearthctl and the 0660 socket are group-accessible) for now (future backups need broad read access); capabilities
+bounded to none (`CapabilityBoundingSet=` empty; revisit for backups, which will
+need CAP_DAC_READ_SEARCH). Socket group `hearthctl` so a non-root admin can use the CLI.
+
+## Internal Go APIs between packages (fixed — implement exactly these)
+
+Parallel work depends on these signatures. Add more exported helpers if needed,
+but do not change these.
+
+```go
+// internal/config  (load.go / watch.go)
+func Default() *Config                                  // apiVersion set, empty controllers map
+func Load(path string) (*Config, error)                 // missing file -> Default(), nil ; wraps os.ErrNotExist never
+func Save(path string, c *Config) error                 // atomic, mkdir parent 0755, file 0640
+func Update(path string, fn func(*Doc) error) error     // node-level, comment-preserving edit; validates before the atomic save
+func (c *Config) Validate() error                       // structural only (apiVersion, names)
+func (c *Config) Controller(name string) ControllerConfig            // zero value if absent
+func (c *Config) SetController(name string, cc ControllerConfig)
+func DecodeSpec(cc ControllerConfig, v any) error       // decodes cc.Spec (empty node -> leaves v unchanged)
+func EncodeSpec(cc *ControllerConfig, v any) error      // encodes v into cc.Spec
+func Watch(ctx context.Context, path string, onChange func()) error  // blocks; debounced 500ms; survives rename-replace
+
+// internal/secrets (file.go)
+func NewFileStore(dir string) *FileStore                // implements Store; honours $CREDENTIALS_DIRECTORY for reads
+
+// internal/systemd (notify.go)
+func Notify(state string) (sent bool, err error)        // no-op (false,nil) when $NOTIFY_SOCKET unset
+func WatchdogInterval() (time.Duration, bool)           // from $WATCHDOG_USEC (+$WATCHDOG_PID check)
+
+// internal/runtime (manager.go / status.go)
+type ManagerOptions struct {
+    Paths   config.Paths
+    Secrets secrets.Store
+    Log     *slog.Logger
+    DryRun  bool                                        // --dry-run on daemon: forces all controllers
+    Version string
+}
+func NewManager(opts ManagerOptions) *Manager
+func (m *Manager) Run(ctx context.Context) error        // loads config, starts api server? NO: api is started by cli daemon cmd
+func (m *Manager) Health() api-agnostic HealthInfo     // see below
+func (m *Manager) Statuses() []ControllerStatus         // all compiled-in controllers, sorted by name, disabled ones Phase=Disabled
+func (m *Manager) Status(name string) (ControllerStatus, bool)
+func (m *Manager) Trigger(ctx context.Context, name string, wait time.Duration) (ControllerStatus, error) // ErrUnknownController / ErrControllerDisabled
+func (m *Manager) Events(controller string, limit int) []Event
+func (m *Manager) Reload() error
+type HealthInfo struct { StartedAt, ConfigLoaded time.Time; ConfigError string; DryRun bool; Running int; SystemdNotify bool; ConfigPath string }
+var ErrUnknownController, ErrControllerDisabled error
+
+func NewMemoryStatus(name, description string) *MemoryStatus // StatusRecorder for in-process use (ddns check)
+func (s *MemoryStatus) Snapshot() ControllerStatus
+
+// internal/api (server.go / client.go)
+type Backend interface {                                 // *runtime.Manager satisfies this via a thin adapter in api
+    Health() runtime.HealthInfo
+    Statuses() []runtime.ControllerStatus
+    Status(name string) (runtime.ControllerStatus, bool)
+    Trigger(ctx context.Context, name string, wait time.Duration) (runtime.ControllerStatus, error)
+    Events(controller string, limit int) []runtime.Event
+    Reload() error
+}
+func NewServer(socketPath string, b Backend, version string, log *slog.Logger) *Server
+func (s *Server) Serve(ctx context.Context) error       // creates socket dir, removes stale socket, chmod 0660, chgrp "hearthctl" if group exists
+func NewClient(socketPath string) Client                // returns *api.Error{Code: CodeUnavailable, Hint: "sudo systemctl start hearthctl"} when socket missing/refused
+
+// internal/providers/cloudflare
+func NewClient(token string, opts ...Option) *Client   // Option: WithBaseURL, WithHTTPClient
+func (c *Client) VerifyToken(ctx) (TokenStatus, error)  // TokenStatus{ID, Status string}
+func (c *Client) ListZones(ctx) ([]Zone, error)         // Zone{ID, Name, Status}
+func (c *Client) ZoneIDByName(ctx, name string) (string, error)
+func (c *Client) ListDNSRecords(ctx, zoneID, name, rtype string) ([]DNSRecord, error)
+func (c *Client) GetDNSRecord(ctx, zoneID, id string) (DNSRecord, error)
+func (c *Client) CreateDNSRecord(ctx, zoneID string, r DNSRecord) (DNSRecord, error)
+func (c *Client) PatchDNSRecordContent(ctx, zoneID, id, content string) (DNSRecord, error)
+type DNSRecord struct{ ID, Name, Type, Content string; Proxied bool; TTL int }
+type APIError struct{ StatusCode, Code int; Message string }  // Retryable(), IsAuth()
+func TokenTemplateURL(tokenName string) string
+func CFCLIAvailable(ctx) (loggedIn bool, err error)     // err if `cf` not on PATH
+func CreateTokenViaCFCLI(ctx, tokenName string, zones []string) (token string, err error)
+
+// internal/controllers/ddns
+const Name = "ddns"
+type Spec struct { ... yaml+json tags, as in the config example ... }
+type RecordSpec struct { Zone, Name, Type string; Proxied bool; TTL int; Create bool }
+func DefaultSpec() Spec
+func (s Spec) Validate() error
+func New(deps runtime.Deps) runtime.Controller          // also registered via init() with runtime.Register
+type Details struct { ... status details, JSON ... }    // what SetDetails receives; CLI/TUI may decode it
+
+// internal/tui
+type Options struct { Client api.Client; Paths config.Paths; Secrets secrets.Store; Version string }
+func Run(ctx context.Context, opts Options) error
+
+// internal/cli
+func Execute(version string) int                         // returns exit code; main does os.Exit(cli.Execute(version))
+```
+
+---
+
+# Phase 2: users, install, self-update, distribution
+
+The repo is **public** (github.com/cristiansteib/hearthctl). No personal data in the
+repo. Releases are free to download and **ed25519-signed**; nothing needs a token.
+
+## Users and permissions (least privilege, few sudos)
+
+| Who | What |
+|---|---|
+| `hearthctl` system user+group | runs the daemon (`User=hearthctl`, `Group=hearthctl`), owns /var/lib/hearthctl (including credentials/), /run/hearthctl |
+| members of group `hearthctl` (admins) | use the CLI/TUI **without sudo**: talk to the socket, edit config, store credentials (through the daemon) |
+| root (sudo) | only `install`, `uninstall`, `self-update` (manual), and the update helper units |
+
+Filesystem:
+- `/usr/local/bin/hearthctl` root:root 0755 (only root can replace it).
+- `/etc/hearthctl` root:hearthctl **2770** (setgid so new files get the group); `config.yaml` 0660 root:hearthctl. `config.Save` / `config.Update` keep group + mode 0660 and works for group members (atomic temp+rename in the setgid dir).
+- `/var/lib/hearthctl` hearthctl:hearthctl 0750 (StateDirectory); `/var/lib/hearthctl/update/` 0750 is where the daemon drops update requests (only `request.json`).
+- `/var/lib/hearthctl/credentials` hearthctl:hearthctl 0700 (`config.DefaultSecretsDir`; daemon + root only). Credentials never live in the group-writable `/etc/hearthctl`; `install` moves files from the old `/etc/hearthctl/credentials` here (symlink-safe) and removes the old directory once empty. Until then the daemon copies missing secrets from the old location at start (covers a self-update from an older release, which replaces only the binary).
+- `/var/lib/hearthctl-update` root:root 0755: `result.json` and `bad-versions` (0644, read by the daemon); `private/` 0700 holds `hearthctl.prev` (previous binary) and `pending.json` (in-progress marker). Only root writes here.
+- `/run/hearthctl-update.lock` root 0600: flock held by `self-update` for a whole install or recovery.
+- `/run/hearthctl` hearthctl:hearthctl 0750 + socket 0660 → group members can connect. (RuntimeDirectory is chowned to User/Group by systemd.)
+
+Root never follows a link planted by a less trusted user. `/etc/hearthctl` is writable
+by the group and `/var/lib/hearthctl` by the daemon user, so every root operation below
+them (install, uninstall, the root `auth` fallback, reading the update request) goes
+through `internal/safefs`: directories are opened with `O_NOFOLLOW|O_DIRECTORY` and
+walked by descriptor (`openat`/`fstatat(AT_SYMLINK_NOFOLLOW)`/`unlinkat`/`renameat`),
+files with `O_NOFOLLOW|O_NONBLOCK`, then `fstat` checks the type (regular file with one
+link, or directory, plus the owner where it matters) and `fchmod`/`fchown` act on the
+descriptor. A symlink, FIFO, device, hard link or wrong owner is refused with
+`permission_denied` and a hint to inspect it; it is never "fixed" through.
+
+Credentials go **through the daemon** so non-root admins never need to read/write the
+credentials dir:
+- API: `GET /v1/secrets` → []secrets.Info ; `PUT /v1/secrets/{name}` body `{"value":"..."}` → secrets.Info ; `DELETE /v1/secrets/{name}`. Name validated; values never returned or logged; body limit 16 KiB. `GET /v1/providers/cloudflare/zones` → `[]api.Zone{id,name,status}` (see "Cloudflare provider + auth").
+- CLI `auth cloudflare|remove|status` use the API when the daemon is reachable. When it is not: if euid==0 write the file directly (symlink-safe; the directory and the new file are fchowned to hearthctl before the rename); otherwise error `unavailable` with hint.
+- `ddns check` when the daemon is reachable runs **in the daemon**: `POST /v1/controllers/{name}/check` → builds a fresh, throwaway instance of the controller with DryRun=true + MemoryStatus, Configure from current config, one Reconcile (60s), returns ControllerStatus (doesn't touch the live controller's status). Falls back to in-process when the daemon is down (works as root or in dev mode).
+
+Commands that need root: `install`, `uninstall`, `self-update` (without `--check`). Everything else must work for a group member. New group membership needs a re-login (`newgrp hearthctl`) — `install` prints that.
+
+## Install
+
+`hearthctl install [--admin USER]... [--no-start] [--json]` (root, idempotent):
+1. Create group+user `hearthctl` (`groupadd --system`, `useradd --system --gid hearthctl --home-dir /var/lib/hearthctl --no-create-home --shell /usr/sbin/nologin`; fall back to busybox `addgroup -S`/`adduser -S` if needed).
+2. Add admins to the group: `--admin` values, default `$SUDO_USER` if set and not root.
+3. Copy the running executable to `/usr/local/bin/hearthctl` (atomic; skip if same path / identical sha256).
+4. Create dirs with the ownership/modes above (symlink-safe; a new dir is made 0700 and then chmodded); migrate `/etc/hearthctl/credentials/*` (regular files only) into `/var/lib/hearthctl/credentials` and remove the old dir if empty (step `credentials-migrate`); hand credential files to hearthctl 0600; write the default config if none (exclusive temp + rename), else fix its owner/mode through the descriptor.
+5. Write the systemd units (embedded in the binary from `deploy/systemd/` via a tiny `deploy` package with `//go:embed`), `systemctl daemon-reload`, `enable hearthctl-update-recover.service`, `enable --now hearthctl.service hearthctl-update.path` unless `--no-start`.
+6. Print (or JSON) what changed + next steps.
+`hearthctl uninstall [--purge]` reverses it (keeps /etc/hearthctl, /var/lib/hearthctl and /var/lib/hearthctl-update unless --purge, which removes them symlink-safely plus the update lock; never removes the user's other data; removes the system user only with --purge).
+
+Front-ends (thin; all real logic is in `hearthctl install`):
+- **curl**: `curl -fsSL https://raw.githubusercontent.com/cristiansteib/hearthctl/main/scripts/install.sh | sudo sh` → detects arch, resolves latest tag via `https://api.github.com/repos/cristiansteib/hearthctl/releases/latest` (or `--version`), downloads the archive + `checksums.txt` (+ `.sig`), verifies sha256 (and the ed25519 signature with `openssl pkeyutl -verify -rawin` when openssl ≥1.1.1 is present; warn if not), extracts to a temp dir, runs `./hearthctl install`. Env `HEARTHCTL_RELEASE_BASE` overrides the download base (for e2e tests).
+- **mise**: `mise use -g github:cristiansteib/hearthctl` (user-level CLI), then `sudo "$(mise which hearthctl)" install` to set up the service. Asset names below are chosen so mise's github backend autodetects them.
+
+## Release artifacts (per tag `vX.Y.Z`)
+
+```
+hearthctl_X.Y.Z_linux_amd64.tar.gz
+hearthctl_X.Y.Z_linux_arm64.tar.gz
+hearthctl_X.Y.Z_linux_armv7.tar.gz
+hearthctl_X.Y.Z_linux_armv6.tar.gz     # each contains: hearthctl, LICENSE, README.md
+checksums.txt                           # sha256sum format: "<hex>  <filename>"
+checksums.txt.sig                       # base64(ed25519 signature over the exact bytes of checksums.txt)
+```
+- Signing key: ed25519. Public key committed at `internal/update/pubkey.go` (`var publicKeyB64 = "..."`, overridable by `-ldflags -X` for tests). Private key lives only in the GitHub Actions secret `HEARTHCTL_SIGNING_KEY` (base64 of the 64-byte private key) and offline with the maintainer. `go run ./scripts/sign -key-env HEARTHCTL_SIGNING_KEY checksums.txt` writes `checksums.txt.sig`; `go run ./scripts/sign -genkey` prints a new keypair.
+- Version is injected with `-X main.version=vX.Y.Z`; non-semver versions (e.g. `dev`, `abc123-dirty`) are "dev builds": never auto-updated.
+
+## Self-update ("hypercheap")
+
+Split by privilege:
+1. **`selfupdate` controller** (in the daemon, unprivileged, enabled by default by `config init`/`install`). Spec: `interval: 24h` (min 1h, ±10% jitter), `auto: true`, `prerelease: false`, `repo: cristiansteib/hearthctl`. Reconcile: one **conditional** `GET https://api.github.com/repos/<repo>/releases/latest` with `If-None-Match: <etag>` (ETag persisted in StateDir; 304 = no body, doesn't count against rate limits); compare semver with the running version. Status details: `{current, latest, updateAvailable, lastCheck, devBuild, requested, lastUpdateResult}`. If newer and `auto` → atomically write `/var/lib/hearthctl/update/request.json` `{"version":"vX.Y.Z","requestedAt":...}` and emit an event. `lastUpdateResult` and the skipped versions are read from the root-written `/var/lib/hearthctl-update/{result.json,bad-versions}` (`update.DefaultStateDir`), never from the daemon's own writable dir. No downloads in the daemon. Cost: one tiny HTTPS request per day.
+2. **`hearthctl-update.path`** (root) watches `PathModified=/var/lib/hearthctl/update/request.json` → starts **`hearthctl-update.service`** (`Type=oneshot`, root, `ExecStart=/usr/local/bin/hearthctl self-update --yes --from-request`, hardened, `TimeoutStartSec=15min`; the updater's own deadline is 12min so it can still roll back before systemd kills it). A request for the latest version that is older than 1h with no `result.json` for that version means the helper did not run: the controller rewrites it (new `requestedAt`, so the path unit fires again) and sets `Degraded` reason `UpdateNotApplied` with the hint `systemctl status hearthctl-update.path`.
+3. **`hearthctl-update-recover.service`** (root, `Type=oneshot`, `Before=hearthctl.service`, `WantedBy=multi-user.target`, hardened, no network) runs `hearthctl self-update --recover` at boot.
+4. **`hearthctl self-update [--check] [--version vX.Y.Z] [--allow-downgrade] [--force] [--from-request] [--recover] [--yes]`**:
+   - `--check`: no root needed; prints `{current, latest, updateAvailable, devBuild}`.
+   - Install path (root): take an exclusive non-blocking `flock` on `/run/hearthctl-update.lock` (created 0600, `O_NOFOLLOW`) for the whole install/rollback — a second caller fails fast with `unavailable` and the hint "another update is running" → make sure `/var/lib/hearthctl-update` (0755) and `private/` (0700) exist, are directories owned by root and not symlinks → if `private/pending.json` exists, recover first (see `--recover`) and stop → resolve target (request file / flag / latest) → refuse downgrades unless `--allow-downgrade` → refuse dev builds unless `--force` → download `checksums.txt` + `.sig`, **verify signature with the embedded key** (hard fail), download the arch archive, verify sha256, extract `hearthctl` to a unique temp file in `/usr/local/bin` (`os.CreateTemp`) → run it with `version --json` and check reported version + that it executes on this arch (the version is recorded in `bad-versions` only when the binary ran and was wrong: clean non-zero exit, wrong version/OS, bad output; timeouts, cancellation and transient exec errors fail the update without banning the version) → ask `systemctl is-active hearthctl` (an error here aborts before anything changed) → copy the old binary to `private/hearthctl.prev` (its sha256 kept in memory) → write `private/pending.json` `{version, previous, previousSha256, startedAt}` → atomic rename → if the daemon was active: `systemctl restart hearthctl`, poll `GET /v1/health` (each call bounded by min(10s, 5x poll interval); a hung call counts as an unhealthy tick) up to 60s until it reports the new version, then require it to stay stable for a window (default 45s; hidden env `HEARTHCTL_UPDATE_STABILITY` overrides it in e2e builds only): same `startedAt`, empty `configError`, and at the end `controllers > 0`, `reconcilesOK > 0` and an unchanged `systemctl show -p NRestarts --value hearthctl` → any failure or error after the swap: restore `.prev` (after re-checking its sha256), restart, record the version in `/var/lib/hearthctl-update/bad-versions` (auto-update skips it) and exit non-zero; never report success on an error path → remove `pending.json` (kept if the restore itself failed, for `--recover`). Write `/var/lib/hearthctl-update/result.json` (read by the controller into status). `--from-request` reads `request.json` symlink-safely (the dir is opened `O_NOFOLLOW|O_DIRECTORY` and must be owned by the hearthctl user; the file is opened by `openat` `O_NOFOLLOW|O_NONBLOCK`, must be a regular file of at most 4 KiB) and deletes it with `unlinkat` when done (not when another update holds the lock).
+   - `--recover` (root): under the same lock, if `private/pending.json` exists (power loss or killed mid-update) restore the previous binary (sha256 checked against the marker), record the target in `bad-versions` only if the swap happened (the installed binary's sha256 differs from the marker's `previousSha256`), write `result.json` (`rolledBack`), clear the marker, and restart the daemon if it is running. Without a marker it does nothing.
+   - Test-only crash hook: a binary built with `-ldflags "-X github.com/cristiansteib/hearthctl/internal/cli.e2eCrashDaemon=1"` makes `hearthctl daemon` log `e2e crash hook` and exit 1 before READY (`version --json` still works), so the e2e suite can exercise health-check failure and rollback. Never set in release builds.
+   - If the running executable is not `/usr/local/bin/hearthctl` (e.g. a mise install), refuse with hint `mise upgrade hearthctl` (unless `--force`).
+   - Base URLs overridable by hidden env vars `HEARTHCTL_UPDATE_API_BASE` (default https://api.github.com) and `HEARTHCTL_RELEASE_BASE` (default https://github.com/<repo>/releases/download) for e2e tests. Likewise `HEARTHCTL_CLOUDFLARE_API_BASE` for the Cloudflare client default base URL. These test-only overrides (and `HEARTHCTL_UPDATE_STABILITY`) work in e2e builds only: `internal/testhooks` ignores them unless the binary is linked with `-X github.com/cristiansteib/hearthctl/internal/testhooks.enabled=1` (as `test/e2e/run.sh` does) or runs under `go test`, so a release binary cannot be pointed at another update or DNS server through its environment. `scripts/install.sh` keeps honouring `HEARTHCTL_RELEASE_BASE` for its own download.
+
+## CI (public repo, GitHub-hosted runners only, frugal)
+
+- Only `runs-on: ubuntu-latest`. **Never** `self-hosted`.
+- `ci.yml`: on push to main + pull_request; `paths` filter (Go files, go.mod/sum, Makefile, .github/workflows, deploy, scripts, test); `concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}`; `timeout-minutes: 10`; `permissions: contents: read`; setup-go with module cache; `make lint test` + one cross build (linux/arm64) as a smoke check. No artifact uploads.
+- `release.yml`: on `workflow_run` of a successful CI push run on `main` (plus manual dispatch); job in the `release` environment (holds `HEARTHCTL_SIGNING_KEY`, deployable from `main` only); `permissions: contents: write` on the job only; `timeout-minutes: 20`. Runs semantic-release (exact versions locked in `.github/release/package-lock.json`, `npm ci --ignore-scripts`) with the conventionalcommits preset; `@semantic-release/exec` runs `make release sign verify-release`; `@semantic-release/github` creates the tag and release with the assets, no comments or labels. No commits are pushed back. The first release (v0.0.1) is cut by hand from the same signed build; semantic-release continues from that tag.
+- Pin actions to full commit SHAs (with a version comment).

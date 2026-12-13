@@ -1,0 +1,7 @@
+/dist/
+/bin/
+/hearthctl
+*.test
+*.out
+/.dev/
+/.github/release/node_modules/

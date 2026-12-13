@@ -1,0 +1,33 @@
+[Unit]
+Description=hearthctl self-update recovery (restore the previous binary after an interrupted update)
+Documentation=https://github.com/cristiansteib/hearthctl
+# Runs at boot before the daemon: if a self-update was cut short (power loss,
+# killed updater), the pending marker in /var/lib/hearthctl-update/private is
+# still there and the previous binary is put back before hearthctl starts.
+Before=hearthctl.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hearthctl self-update --recover
+TimeoutStartSec=5min
+
+# Hardening (as hearthctl-update.service, without network access).
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/usr/local/bin
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=hearthctl update request watcher
+Documentation=https://github.com/cristiansteib/hearthctl
+
+[Path]
+# The unprivileged daemon drops this file when a newer release is available;
+# hearthctl-update.service (root) then performs the verified update.
+PathModified=/var/lib/hearthctl/update/request.json
+Unit=hearthctl-update.service
+
+[Install]
+WantedBy=paths.target

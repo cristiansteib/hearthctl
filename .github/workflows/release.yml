@@ -1,0 +1,58 @@
+name: Release
+
+# semantic-release cuts a release when CI passes on main and the new commits
+# warrant one (fix: -> patch, feat: -> minor, BREAKING CHANGE -> major).
+# It never pushes commits; it only creates the vX.Y.Z tag and the GitHub release
+# with signed archives. Runs only after a green CI run of a push to main, so no
+# work is duplicated and no fork code ever runs with the signing key.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release # holds HEARTHCTL_SIGNING_KEY; restricted to main
+    permissions:
+      contents: write # create the tag and the release; nothing else
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Install pinned semantic-release (lockfile, no install scripts)
+        run: npm ci --prefix .github/release --ignore-scripts --no-audit --no-fund
+
+      - name: Release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEARTHCTL_SIGNING_KEY: ${{ secrets.HEARTHCTL_SIGNING_KEY }}
+        run: .github/release/node_modules/.bin/semantic-release

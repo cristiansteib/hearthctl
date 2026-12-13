@@ -1,0 +1,111 @@
+# Security
+
+Permissions, credentials, signing and update safety. Back to the [README](../README.md).
+
+## Permissions
+
+The daemon runs as the unprivileged `hearthctl` user. Members of the `hearthctl` group
+administer it without `sudo`. There is no network listener: the control API is a Unix
+socket, and remote administration is over SSH.
+
+| Who | What they can do |
+|---|---|
+| `hearthctl` user | runs the daemon; owns `/var/lib/hearthctl` (including `credentials/`) and `/run/hearthctl` |
+| members of group `hearthctl` | everything else: `status`, `controller ...`, `ddns ...`, `auth ...`, `config ...`, `ui`. They talk to the daemon over its socket and edit the config file |
+| root (`sudo`) | only `install`, `uninstall`, and `self-update` (and the update helper units that run it) |
+
+Add yourself to the group (needs a new login, or `newgrp hearthctl`, to take effect):
+
+```sh
+sudo usermod -aG hearthctl "$USER"
+```
+
+Paths and modes: [Operations](operations.md#where-state-lives).
+
+Root never works through a link a less trusted user planted. Group members can write
+`/etc/hearthctl` and the daemon user can write `/var/lib/hearthctl`, so everything root
+does below them (`install`, `uninstall`, the root `auth` fallback, reading an update
+request) opens each entry without following symlinks, checks on the open descriptor
+that it is a plain directory or a regular file with a single link (and the expected
+owner where it matters), and changes modes and owners through that descriptor. A
+symlink, FIFO, device or hard link found there is refused with `permission_denied`
+(exit 5) and a hint to inspect and remove it; it is never "fixed". Root's own update
+state lives in `/var/lib/hearthctl-update`, which only root can write.
+
+## Credentials
+
+Credentials are stored **through the daemon**, so group members never read or write
+`/var/lib/hearthctl/credentials` (`hearthctl:hearthctl` 0700, inside the daemon's state
+directory, not in the group-writable `/etc/hearthctl`). If the daemon is down,
+`hearthctl auth ...` works as root only, and otherwise fails with `unavailable` and a
+hint. Older releases kept them in `/etc/hearthctl/credentials`; `sudo hearthctl
+install` moves them. The token is verified before
+it is stored, is least-privilege (Zone:Read and DNS:Edit), and is never printed or
+logged. Tokens are not kept in the config file. How to store one:
+[CLI reference](cli.md#storing-a-cloudflare-token).
+
+## Safety properties
+
+- Nothing external is ever deleted. `ddns remove-record` only stops managing a record.
+- Data that fails validation is never written. A record is updated only when
+  `quorum` independent sources agree on the address.
+- Every command supports dry-run.
+- A bad config reload keeps the last good config.
+
+## CGNAT
+
+DDNS can only make a host reachable if the router's WAN address is public. Many ISPs
+put customers behind carrier-grade NAT, using addresses in `100.64.0.0/10`. hearthctl
+refuses to publish such an address (`NonPublicIP`). Publishing it would not make the
+host reachable. If `hearthctl ddns check` reports `NonPublicIP`, use
+[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
+for inbound access instead.
+
+## Update safety
+
+hearthctl updates itself from signed GitHub releases. The `selfupdate` controller
+(on by default) checks once a day with a single conditional request to the GitHub
+API (an unchanged answer is a bodyless `304`). When a newer release exists and
+`auto: true`, the unprivileged daemon only writes
+`/var/lib/hearthctl/update/request.json`; the root-only `hearthctl-update.path` unit
+then runs `hearthctl self-update --from-request`, which reads that file without
+following links (at most 4 KiB). The daemon never downloads or installs anything
+itself, and the worst a compromised daemon or group member can do to updates is make
+one be skipped.
+
+Every update:
+
+1. takes the lock `/run/hearthctl-update.lock`; a second update started meanwhile
+   fails at once ("another update is running");
+2. verifies the ed25519 signature of `checksums.txt` against the key compiled into
+   the binary (no valid signature, no update);
+3. verifies the archive's sha256 and runs the new binary once (`version --json`);
+4. keeps the old binary in the root-only `/var/lib/hearthctl-update/private/` (its
+   hash is re-checked before any restore), writes a pending marker there, and
+   replaces `/usr/local/bin/hearthctl`;
+5. restarts the daemon, waits up to 60s for it to report the new version, then
+   requires it to stay healthy for 45s: no restart (same start time, systemd
+   `NRestarts` unchanged), no config error, at least one running controller and at
+   least one successful reconcile;
+6. on any failure restores the old binary and lists the version in
+   `/var/lib/hearthctl-update/bad-versions`, which auto-update skips (delete the line,
+   or run `sudo hearthctl self-update --force`, to retry).
+
+If the machine loses power or the updater is killed mid-update, the pending marker
+survives and `hearthctl-update-recover.service` restores the previous binary at the
+next boot, before the daemon starts (by hand: `sudo hearthctl self-update --recover`).
+The outcome is written to `/var/lib/hearthctl-update/result.json`. Dev builds
+(version not `vX.Y.Z`) are never auto-updated. Commands and config:
+[Operations](operations.md#updates).
+
+## Verifying a release by hand
+
+Release key (ed25519, base64): `5rv20NORJGR9unm81pVjBpvulfFASPzc8riT6DKRFJU=`
+
+```sh
+go run ./scripts/sign -verify -pub 5rv20NORJGR9unm81pVjBpvulfFASPzc8riT6DKRFJU= checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+```
+
+The install script performs the same checks with `openssl`. mise does not
+([Install](install.md#with-mise)).

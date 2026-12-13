@@ -1,0 +1,79 @@
+# Configuration
+
+The config file, the ddns and selfupdate specs, and examples. Back to the [README](../README.md).
+
+The config file is `/etc/hearthctl/config.yaml`. `hearthctl config init` writes a
+commented default. The daemon reloads the file when it changes. If the new file is
+invalid, the daemon keeps the last good config and reports the error in `status`.
+Use `hearthctl config validate` before saving edits by hand.
+
+The CLI and the TUI edit the file in place, so the comments and key order that
+`config init` wrote survive `controller enable`, `ddns add-record` and the other edit
+commands. (Blank lines between sections are not kept.)
+
+Tokens and other secrets are not stored in this file. They live in
+`/var/lib/hearthctl/credentials/` (mode 0700, owned by the `hearthctl` user) and are
+managed through the daemon (`hearthctl auth ...`). See [Security](security.md).
+
+## Example
+
+```yaml
+apiVersion: hearthctl/v1
+daemon:
+  logLevel: info
+controllers:
+  ddns:
+    enabled: true
+    spec:
+      interval: 5m
+      ipv4: true
+      ipv6: false
+      records:
+        - zone: example.com
+          name: home.example.com
+          type: A            # A | AAAA (if omitted: A when ipv4, AAAA when ipv6 -> one entry each)
+          proxied: false     # only applied when creating
+          ttl: 0             # 0 = keep existing / auto(1) on create
+          create: false      # create record if missing; default false (safe)
+      sources:               # optional; defaults below
+        ipv4: [https://api4.ipify.org, https://ipv4.icanhazip.com, https://v4.ident.me, cloudflare-trace]
+        ipv6: [https://api6.ipify.org, https://ipv6.icanhazip.com, https://v6.ident.me, cloudflare-trace]
+        quorum: 2            # min agreeing sources
+      ipv6Interface: ""      # optional: take global IPv6 from this iface instead of HTTP (Linux: skips temporary/deprecated/tentative addrs, prefers longest preferred lifetime)
+```
+
+## ddns spec (`controllers.ddns.spec`)
+
+- `interval`: resync period, default `5m`, minimum `1m`.
+- `quorum`: how many sources must agree on an address. If no quorum is reached,
+  DNS is not touched.
+- `create`: create a missing record. Default `false`.
+- `proxied`, `ttl`: applied only when a record is created. Existing records keep
+  their values.
+
+Records are created only if they already exist, unless you pass `--create` to
+`ddns add-record`. Use `--type AAAA` for IPv6. Without `--zone`, hearthctl asks
+Cloudflare (through the daemon, using the stored token) for your zones and picks the
+longest zone name that contains the record, so `example.co.uk` and delegated sub-zones
+work. If no zone matches, it fails with `invalid_argument` and lists the zones it can
+see. Pass `--zone example.com` to skip the lookup (for example before a token is
+stored).
+
+`hearthctl ddns check` is a dry-run of the reconcile. It makes no changes. It runs
+inside the daemon when the daemon is reachable, so it uses the stored token without you
+needing to read it.
+
+If `ddns check` reports `NonPublicIP`, see the CGNAT note in
+[Security](security.md#cgnat).
+
+## selfupdate spec (`controllers.selfupdate.spec`)
+
+| Key | Default | Notes |
+|---|---|---|
+| `interval` | `24h` | minimum `1h`, plus or minus 10% jitter |
+| `auto` | `true` | set `false` to only get notified in `status` |
+| `prerelease` | `false` | |
+| `repo` | `cristiansteib/hearthctl` | |
+
+How updates work: [Security](security.md#update-safety) and
+[Operations](operations.md#updates).

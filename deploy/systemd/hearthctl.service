@@ -1,0 +1,77 @@
+[Unit]
+Description=hearthctl host controller manager
+Documentation=https://github.com/cristiansteib/hearthctl
+# DDNS needs working networking at start; network-online waits for it.
+After=network-online.target
+Wants=network-online.target
+# Never give up restarting: a crash loop is better than a host that silently stops reconciling.
+StartLimitIntervalSec=0
+
+[Service]
+# Type=notify: the daemon reports READY=1 only after controllers are started,
+# so `systemctl start` blocks until it is actually up.
+Type=notify
+# Only the main process may send sd_notify messages (no child can fake READY/WATCHDOG).
+NotifyAccess=main
+ExecStart=/usr/local/bin/hearthctl daemon
+# A hung loop stops sending WATCHDOG=1 after 60s and systemd kills + restarts it.
+WatchdogSec=60
+Restart=always
+RestartSec=5
+# Time allowed for the daemon to flush status and stop controllers (it aims for <=10s).
+TimeoutStopSec=15
+
+# Unprivileged system user and group, created by `hearthctl install`. Members
+# of the group use the CLI without sudo: the socket is 0660 hearthctl:hearthctl.
+User=hearthctl
+Group=hearthctl
+# Files the daemon creates are group-readable but never world-readable.
+UMask=0027
+# /run/hearthctl holds the control socket; systemd chowns it to User:Group.
+RuntimeDirectory=hearthctl
+RuntimeDirectoryMode=0750
+# /var/lib/hearthctl: status.json, event state, DNS zone-id cache, update
+# requests and credentials/ (0700, secrets stored through the daemon).
+StateDirectory=hearthctl
+StateDirectoryMode=0750
+# /etc/hearthctl is created by `hearthctl install` (root:hearthctl 2770, setgid);
+# no ConfigurationDirectory= because systemd would want to reset its mode.
+
+# Hardening.
+NoNewPrivileges=yes
+# No capabilities at all: ddns only needs files it owns, outbound HTTPS and
+# unprivileged netlink multicast. Revisit when backups need broader read access.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Whole filesystem read-only, except the paths listed below and the systemd-managed directories.
+ProtectSystem=strict
+# /etc stays readable under ProtectSystem=strict; the daemon only reads config
+# there. Credentials live in /var/lib/hearthctl/credentials, never in the
+# group-writable /etc/hearthctl.
+ProtectHome=read-only
+# State (including credentials). Redundant with StateDirectory, kept explicit.
+ReadWritePaths=/var/lib/hearthctl
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+# No writes to /sys/fs/cgroup or cgroup-based settings.
+ProtectControlGroups=yes
+# Cannot change the system clock (ddns and backups do not need it).
+ProtectClock=yes
+# Cannot change the hostname.
+ProtectHostname=yes
+# Unix socket for the CLI, IPv4/IPv6 for Cloudflare and IP sources, netlink for address changes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# No new namespaces (no containers or sandboxes spawned by the daemon).
+RestrictNamespaces=yes
+# No realtime scheduling.
+RestrictRealtime=yes
+# Locks the execution domain (no personality() tricks).
+LockPersonality=yes
+# Blocks the non-native syscall ABIs (e.g. x32 or 32-bit compat on 64-bit kernels).
+SystemCallArchitectures=native
+# The daemon is a small Go process; a limit catches runaway memory use early.
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

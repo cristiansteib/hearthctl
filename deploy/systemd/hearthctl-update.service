@@ -1,0 +1,37 @@
+[Unit]
+Description=hearthctl self-update (verified, signed release)
+Documentation=https://github.com/cristiansteib/hearthctl
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Runs as root on demand (started by hearthctl-update.path); never restarts itself.
+Type=oneshot
+ExecStart=/usr/local/bin/hearthctl self-update --yes --from-request
+# The updater gives up and rolls back after 12 minutes on its own (download,
+# health check, 45s stability window); this limit only catches a hung process.
+TimeoutStartSec=15min
+
+# Hardening. This unit must replace /usr/local/bin/hearthctl, write its
+# root-only state in /var/lib/hearthctl-update, consume the request in
+# /var/lib/hearthctl/update, take /run/hearthctl-update.lock and run
+# `systemctl restart hearthctl`, so it keeps root and the system view, but
+# nothing else.
+NoNewPrivileges=yes
+# /usr, /boot and /etc are read-only; /var, /run and /usr/local stay writable
+# (ProtectSystem=full does not touch /var; /usr/local lives under /usr, so it is
+# re-opened below).
+ProtectSystem=full
+ReadWritePaths=/usr/local/bin
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
