@@ -4,9 +4,9 @@
  Public IP:   198.51.100.20                  <4> secrets       <q> quit       <t> toggle                                                  
  Controllers: ddns Ready  selfupdate Ready                     <d> describe                                                               
 ┌────────────────────────────────────────────────────────── Controllers(all)[2] ───────────────────────────────────────────────────────────┐
-│ Name          Status       CPU  CPU peak  Memory  Mem peak  Enabled  Message                                                             │
-│▌ddns          Ready       0.4%      3.1%   9.8Mi      12Mi  true     -                                                                   │
-│ selfupdate    Ready       0.0%      1.2%   8.1Mi     8.9Mi  true     -                                                                   │
+│ Name          Status     CPU         Memory        Dry-run  Message                                                                      │
+│▌ddns          Ready      0.4% ↑3.1%  9.8Mi ↑12Mi   false    -                                                                            │
+│ selfupdate    Ready      0.0% ↑1.2%  8.1Mi ↑8.9Mi  false    -                                                                            │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │

@@ -37,20 +37,14 @@ func buildRows(cols []resources.Column, objs []resources.Object) []row {
 	rows := make([]row, len(objs))
 	for i, o := range objs {
 		r := row{name: o.Metadata.Name, owner: o.Metadata.Owner, cells: make([]string, len(cols)), health: make([]string, len(cols))}
-		for j, c := range cols {
-			v := ""
-			if c.Value != nil {
-				v = c.Value(o)
+		for j, c := range resources.Cells(cols, o) {
+			r.cells[j] = c.Text
+			if strings.TrimSpace(c.Text) == "" {
+				r.cells[j] = "-"
 			}
-			if strings.TrimSpace(v) == "" {
-				v = "-"
-			}
-			r.cells[j] = strings.ReplaceAll(v, "\n", " ")
-			if c.Health != nil {
-				r.health[j] = c.Health(o)
-				if healthRank(r.health[j]) > healthRank(r.worst) {
-					r.worst = r.health[j]
-				}
+			r.health[j] = c.Health
+			if healthRank(c.Health) > healthRank(r.worst) {
+				r.worst = c.Health
 			}
 		}
 		rows[i] = r

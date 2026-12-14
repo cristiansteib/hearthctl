@@ -54,6 +54,9 @@ var (
 )
 
 // RegisterKind adds a kind. Call it from init(); a duplicate name panics.
+// Its columns are compiled on first use, not here, so processes that never
+// print a table (the daemon, controller processes) do not pay for CEL;
+// TestRegisteredColumnsCompile checks them.
 func RegisterKind(k Kind, h Handler) {
 	regMu.Lock()
 	defer regMu.Unlock()

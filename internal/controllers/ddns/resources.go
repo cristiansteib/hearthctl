@@ -8,6 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/resources"
 )
@@ -46,11 +47,6 @@ spec:
   create: false
 `
 
-func recordStatus(o resources.Object) *resources.DNSRecordStatus {
-	st, _ := o.Status.(*resources.DNSRecordStatus)
-	return st
-}
-
 func init() {
 	resources.RegisterKind(resources.Kind{
 		Name: resources.KindDNSRecord, Plural: "dnsrecords", ShortNames: []string{"rec"},
@@ -58,53 +54,15 @@ func init() {
 		Creatable:   true, Deletable: true, DeleteNote: RecordDeleteNote,
 		Template: func() string { return recordTemplate },
 		Columns: []resources.Column{
-			{Name: "Name", Priority: 0, MinWidth: 20, Value: func(o resources.Object) string { return o.Metadata.Name }},
-			{Name: "Status", Priority: 0, MinWidth: 9, Value: func(o resources.Object) string {
-				st := recordStatus(o)
-				switch {
-				case st == nil:
-					return "Unknown"
-				case st.InSync:
-					return "InSync"
-				case st.Reason != "":
-					return st.Reason
-				}
-				return "OutOfSync"
-			}, Health: func(o resources.Object) string {
-				st := recordStatus(o)
-				switch {
-				case st == nil:
-					return ""
-				case st.InSync:
-					return "ok"
-				case st.LastError != "":
-					return "bad"
-				}
-				return "warn"
-			}},
-			{Name: "Zone", Priority: 1, MinWidth: 12, Value: func(o resources.Object) string { return resources.SpecValue(o, "zone") }},
-			{Name: "Type", Priority: 1, MinWidth: 4, Value: func(o resources.Object) string { return resources.SpecValue(o, "type") }},
-			{Name: "Current", Priority: 2, MinWidth: 15, Value: func(o resources.Object) string {
-				if st := recordStatus(o); st != nil {
-					return st.Current
-				}
-				return ""
-			}},
-			{Name: "In sync", Priority: 3, MinWidth: 7, Value: func(o resources.Object) string {
-				if st := recordStatus(o); st != nil {
-					return map[bool]string{true: "yes", false: "no"}[st.InSync]
-				}
-				return ""
-			}},
-			{Name: "Proxied", Priority: 4, MinWidth: 7, Value: func(o resources.Object) string {
-				return map[bool]string{true: "yes", false: "no"}[resources.SpecValue(o, "proxied") == "true"]
-			}},
-			{Name: "Age", Priority: 3, MinWidth: 4, Value: func(o resources.Object) string {
-				if st := recordStatus(o); st != nil {
-					return resources.Age(st.LastChanged)
-				}
-				return ""
-			}},
+			{Name: "Name", MinWidth: 20, JSONPath: ".metadata.name"},
+			{Name: "Status", MinWidth: 9,
+				Expression: `!has(self.status) ? "Unknown" : self.status.inSync ? "InSync" : has(self.status.reason) ? self.status.reason : "OutOfSync"`,
+				Health:     `!has(self.status) ? "" : self.status.inSync ? "ok" : has(self.status.lastError) ? "bad" : "warn"`},
+			{Name: "Zone", Priority: 1, MinWidth: 12, JSONPath: ".spec.zone"},
+			{Name: "Type", Priority: 1, MinWidth: 4, JSONPath: ".spec.type"},
+			{Name: "Current", Priority: 2, MinWidth: 15, JSONPath: ".status.current"},
+			{Name: "Age", Priority: 3, MinWidth: 4, Type: columns.TypeDate, JSONPath: ".status.lastChanged"},
+			{Name: "Proxied", Priority: 4, MinWidth: 7, Type: columns.TypeBoolean, JSONPath: ".spec.proxied"},
 		},
 	}, recordHandler{})
 }

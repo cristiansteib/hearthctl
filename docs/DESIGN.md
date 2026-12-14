@@ -111,7 +111,7 @@ Use `log/slog` for logging; stdlib `net/http` for HTTP.
   2s: CPU (% of one core) and resident memory, with peaks since the daemon
   started (the kernel's `VmHWM` for memory), CPU seconds and restarts. They are
   in `status.process` of each Controller, the `CPU`/`Memory` columns of
-  `get ctl` and the TUI, and (for the daemon process itself) `Health.process`.
+  `get ctl` and the TUI (now and ↑peak in one cell), and (for the daemon process itself) `Health.process`.
   Never persisted.
 - Watchdog: a supervisor goroutine pings `WATCHDOG=1` only while the manager's
   main loop and every worker are responsive (each worker heartbeats; a worker
@@ -277,6 +277,15 @@ Objects are views: `spec` lives in `config.yaml` (edited in place, comments kept
 spec `enabled`, `dryRun`, `settings` = the controller spec minus keys other kinds own),
 `DNSRecord` (rec; registered by the ddns package, owns `controllers.ddns.spec.records`),
 `Event` (ev, read-only), `Secret` (sec, read-only, metadata only, never values).
+
+Columns are declared, not coded, like a CRD's `additionalPrinterColumns`
+(`internal/columns`): a `jsonPath` (kubectl subset) or a CEL `expression` over the
+object's JSON form, with `type`, `format`, `priority` and a CEL `health` (cell and row
+colour). The CLI, TUI, `-o custom-columns`/`-o jsonpath` and `api-resources` all use
+the same definitions, and the config's `additionalPrinterColumns` add or replace them
+per kind. CEL programs are compiled on first use and cached (cost-limited, so a user
+expression cannot stall a render); processes that never print a table (the daemon and
+the controller processes) never compile any. A test compiles every built-in column.
 
 Contract (`internal/resources`, `types.go` frozen, additive changes only):
 `NewStore(StoreOptions)` with `List/Get/Apply/Delete/DeleteVersion/Create/Kinds`;

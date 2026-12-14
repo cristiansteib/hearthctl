@@ -38,11 +38,6 @@ func specVal(o resources.Object, key string) string {
 	return ""
 }
 
-func statusMap(o resources.Object) map[string]string {
-	m, _ := o.Status.(map[string]string)
-	return m
-}
-
 func node(s string) *yaml.Node {
 	var n yaml.Node
 	if err := yaml.Unmarshal([]byte(s), &n); err != nil {
@@ -63,67 +58,39 @@ spec:
 `
 
 func newFakeStore() *fakeStore {
-	st := func(k string) func(resources.Object) string {
-		return func(o resources.Object) string { return statusMap(o)[k] }
-	}
-	sp := func(k string) func(resources.Object) string {
-		return func(o resources.Object) string { return specVal(o, k) }
-	}
-	inSyncHealth := func(o resources.Object) string {
-		switch statusMap(o)["inSync"] {
-		case "yes":
-			return "ok"
-		case "no":
-			return "bad"
-		}
-		return ""
-	}
-	phaseHealth := func(o resources.Object) string {
-		switch statusMap(o)["phase"] {
-		case "Ready":
-			return "ok"
-		case "Degraded":
-			return "warn"
-		case "Failed":
-			return "bad"
-		}
-		return ""
-	}
-	name := func(o resources.Object) string { return o.Metadata.Name }
+	phaseHealth := `value == "Ready" ? "ok" : value == "Degraded" ? "warn" : value == "Failed" ? "bad" : ""`
 	f := &fakeStore{
 		kinds: []resources.Kind{
 			{Name: resources.KindController, Plural: "controllers", ShortNames: []string{"ctl"}, Description: "Background jobs that keep things in shape",
 				Columns: []resources.Column{
-					{Name: "Name", MinWidth: 12, Value: name},
-					{Name: "Status", MinWidth: 9, Value: st("phase"), Health: phaseHealth},
-					{Name: "CPU", Priority: 1, MinWidth: 5, Value: st("cpu")},
-					{Name: "CPU peak", Priority: 2, MinWidth: 8, Value: st("cpuPeak")},
-					{Name: "Memory", Priority: 1, MinWidth: 6, Value: st("mem")},
-					{Name: "Mem peak", Priority: 2, MinWidth: 8, Value: st("memPeak")},
-					{Name: "Enabled", Priority: 1, MinWidth: 7, Value: sp("enabled")},
-					{Name: "Message", Priority: 4, MinWidth: 20, Value: st("message")},
+					{Name: "Name", MinWidth: 12, JSONPath: ".metadata.name"},
+					{Name: "Status", MinWidth: 9, JSONPath: ".status.phase", Health: phaseHealth},
+					{Name: "CPU", Priority: 1, MinWidth: 10, Expression: `self.status.cpu + " ↑" + self.status.cpuPeak`},
+					{Name: "Memory", Priority: 1, MinWidth: 11, Expression: `self.status.mem + " ↑" + self.status.memPeak`},
+					{Name: "Dry-run", Priority: 3, Type: "boolean", JSONPath: ".spec.dryRun"},
+					{Name: "Message", Priority: 1, MinWidth: 20, JSONPath: ".status.message"},
 				}},
 			{Name: resources.KindDNSRecord, Plural: "dnsrecords", ShortNames: []string{"rec"}, Description: "DNS records kept pointed at this host",
 				Creatable: true, Deletable: true, Template: func() string { return recTemplate },
 				DeleteNote: "This stops hearthctl managing the record. It is not deleted in Cloudflare.",
 				Columns: []resources.Column{
-					{Name: "Name", MinWidth: 20, Value: name},
-					{Name: "Type", Priority: 1, MinWidth: 4, Value: sp("type")},
-					{Name: "Zone", Priority: 1, MinWidth: 12, Value: sp("zone")},
-					{Name: "Current", Priority: 2, MinWidth: 15, Value: st("current")},
-					{Name: "In sync", MinWidth: 7, Value: st("inSync"), Health: inSyncHealth},
-					{Name: "Age", Priority: 3, MinWidth: 4, Value: st("age")},
+					{Name: "Name", MinWidth: 20, JSONPath: ".metadata.name"},
+					{Name: "Type", Priority: 1, MinWidth: 4, JSONPath: ".spec.type"},
+					{Name: "Zone", Priority: 1, MinWidth: 12, JSONPath: ".spec.zone"},
+					{Name: "Current", Priority: 2, MinWidth: 15, JSONPath: ".status.current"},
+					{Name: "In sync", MinWidth: 7, JSONPath: ".status.inSync", Health: `value == "yes" ? "ok" : value == "no" ? "bad" : ""`},
+					{Name: "Age", Priority: 3, MinWidth: 4, JSONPath: ".status.age"},
 				}},
 			{Name: resources.KindEvent, Plural: "events", ShortNames: []string{"ev"}, Description: "What the controllers did recently", ReadOnly: true,
 				Columns: []resources.Column{
-					{Name: "Age", MinWidth: 4, Value: st("age")},
-					{Name: "Reason", MinWidth: 12, Value: st("reason")},
-					{Name: "Message", MinWidth: 30, Value: st("message")},
+					{Name: "Age", MinWidth: 4, JSONPath: ".status.age"},
+					{Name: "Reason", MinWidth: 12, JSONPath: ".status.reason"},
+					{Name: "Message", MinWidth: 30, JSONPath: ".status.message"},
 				}},
 			{Name: resources.KindSecret, Plural: "secrets", ShortNames: []string{"sec"}, Description: "Stored credentials (values never shown)", ReadOnly: true,
 				Columns: []resources.Column{
-					{Name: "Name", MinWidth: 16, Value: name},
-					{Name: "Status", MinWidth: 7, Value: st("present")},
+					{Name: "Name", MinWidth: 16, JSONPath: ".metadata.name"},
+					{Name: "Status", MinWidth: 7, JSONPath: ".status.present"},
 				}},
 		},
 		objs: map[string][]resources.Object{},

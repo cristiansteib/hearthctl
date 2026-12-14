@@ -220,6 +220,9 @@ cpid=$(ctl_pid ddns)
 [ "$(ctl_pid selfupdate)" != "$cpid" ] && ok "  selfupdate has a process of its own" || fail "shared process"
 wait_for 10 "  memory and peak reported" bash -c "su - alice -c 'hearthctl get ctl/ddns -o json' | python3 -c 'import json,sys; p=json.load(sys.stdin)[\"status\"][\"process\"]; sys.exit(0 if p[\"memoryBytes\"]>0 and p[\"memoryPeakBytes\"]>=p[\"memoryBytes\"] else 1)'"
 as_alice "hearthctl get ctl" | head -1 | grep -q "CPU .*MEMORY" && ok "  get ctl shows CPU and memory columns" || fail "columns: $(as_alice 'hearthctl get ctl' | head -1)"
+as_alice "hearthctl get ctl" | grep "^ddns " | grep -q "% ↑.*i ↑" && ok "  CPU and memory cells carry their peaks" || fail "peaks: $(as_alice 'hearthctl get ctl')"
+[ "$(as_alice "hearthctl get ctl ddns -o jsonpath='{.status.process.pid}'")" = "$(ctl_pid ddns)" ] && ok "  -o jsonpath reads the status" || fail "jsonpath: $(as_alice "hearthctl get ctl ddns -o jsonpath='{.status.process.pid}'" 2>&1)"
+as_alice "hearthctl get ctl -o custom-columns=NAME:.metadata.name,PID:.status.process.pid" | grep -Eq "^ddns +$(ctl_pid ddns) *$" && ok "  -o custom-columns reads the status" || fail "custom-columns: $(as_alice 'hearthctl get ctl -o custom-columns=NAME:.metadata.name,PID:.status.process.pid' 2>&1)"
 dpid=$(daemon_pid)
 kill -9 "$cpid"
 wait_for 20 "crashed controller restarted in a new process" bash -c "p=\$(su - alice -c 'hearthctl get ctl/ddns -o json' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"status\"].get(\"process\",{}).get(\"pid\",0))'); [ \"\$p\" != 0 ] && [ \"\$p\" != $cpid ]"

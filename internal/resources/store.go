@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
@@ -21,18 +24,101 @@ const (
 	ActionDeleted    = "deleted"
 )
 
-type store struct{ opts StoreOptions }
+type store struct {
+	opts StoreOptions
 
-// NewStore returns the config-backed Store. It is stateless (every call
-// reads the config and asks the daemon afresh), so it is safe for
-// concurrent use.
+	mu      sync.Mutex
+	colStat os.FileInfo
+	extra   map[string][]Column // kind name → the config's additional columns
+}
+
+// NewStore returns the config-backed Store. Every call reads the config and
+// asks the daemon afresh (only the config's additional printer columns are
+// cached, until the file changes), so it is safe for concurrent use.
 func NewStore(opts StoreOptions) Store { return &store{opts: opts} }
 
-func (s *store) Kinds() []Kind { return RegisteredKinds() }
+func init() {
+	config.KnownKind = func(name string) bool { _, ok := lookup(name); return ok }
+}
+
+func (s *store) Kinds() []Kind {
+	ks := RegisteredKinds()
+	for i := range ks {
+		ks[i] = s.withColumns(ks[i])
+	}
+	return ks
+}
 
 func (s *store) Kind(name string) (Kind, bool) {
 	r, ok := lookup(name)
-	return r.kind, ok
+	if !ok {
+		return Kind{}, false
+	}
+	return s.withColumns(r.kind), true
+}
+
+// withColumns adds the config's additionalPrinterColumns for k: a column
+// named like a built-in one replaces it, others are appended.
+func (s *store) withColumns(k Kind) Kind {
+	extra := s.additionalColumns()[k.Name]
+	if len(extra) == 0 {
+		return k
+	}
+	cols := append([]Column(nil), k.Columns...)
+next:
+	for _, c := range extra {
+		for i := range cols {
+			if strings.EqualFold(cols[i].Name, c.Name) {
+				cols[i] = c
+				continue next
+			}
+		}
+		cols = append(cols, c)
+	}
+	k.Columns = cols
+	return k
+}
+
+func (s *store) additionalColumns() map[string][]Column {
+	if s.opts.ConfigPath == "" {
+		return nil
+	}
+	fi, err := os.Stat(s.opts.ConfigPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.colStat, s.extra = nil, nil
+		return nil
+	}
+	if s.colStat != nil && fi.ModTime().Equal(s.colStat.ModTime()) && fi.Size() == s.colStat.Size() {
+		return s.extra
+	}
+	s.colStat, s.extra = fi, nil
+	cfg, err := config.Load(s.opts.ConfigPath)
+	if err != nil {
+		return nil // reported by every other call that reads the config
+	}
+	for name, cols := range cfg.AdditionalPrinterColumns {
+		if r, ok := lookup(name); ok {
+			if s.extra == nil {
+				s.extra = map[string][]Column{}
+			}
+			s.extra[r.kind.Name] = append(s.extra[r.kind.Name], cols...)
+		}
+	}
+	return s.extra
+}
+
+// Cells renders cols for o: each column reads the object's JSON form.
+func Cells(cols []Column, o Object) []columns.Cell {
+	if o.SpecJSON == nil {
+		FillSpecJSON(&o)
+	}
+	d, err := columns.Document(o)
+	if err != nil {
+		return make([]columns.Cell, len(cols))
+	}
+	return columns.Render(cols, d)
 }
 
 func (s *store) resolve(kind string) (registration, error) {

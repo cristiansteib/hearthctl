@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/resources"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
@@ -107,8 +108,8 @@ func (m *Model) daemonState() string {
 	}
 	out := st.ok.Render(up)
 	if p := m.health.Process; p != nil {
-		out += "   " + st.smoke.Render("cpu ") + st.text.Render(resources.Percent(p.CPUPercent)) +
-			"   " + st.smoke.Render("mem ") + st.text.Render(resources.Bytes(p.MemoryBytes))
+		out += "   " + st.smoke.Render("cpu ") + st.text.Render(columns.Percent(p.CPUPercent)) +
+			"   " + st.smoke.Render("mem ") + st.text.Render(columns.Quantity(float64(p.MemoryBytes)))
 	}
 	return out
 }

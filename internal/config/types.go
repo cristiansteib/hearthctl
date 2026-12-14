@@ -5,6 +5,8 @@
 package config
 
 import (
+	"github.com/cristiansteib/hearthctl/internal/columns"
+
 	"os"
 	"time"
 
@@ -66,7 +68,16 @@ type Config struct {
 	APIVersion  string                      `yaml:"apiVersion"`
 	Daemon      DaemonConfig                `yaml:"daemon"`
 	Controllers map[string]ControllerConfig `yaml:"controllers"`
+	// AdditionalPrinterColumns adds columns to `get` and the TUI, per kind
+	// (its name, plural or short name), like a CRD's
+	// additionalPrinterColumns. A column named like a built-in one
+	// replaces it.
+	AdditionalPrinterColumns map[string][]columns.Column `yaml:"additionalPrinterColumns,omitempty"`
 }
+
+// KnownKind reports whether a resource kind exists, for validating
+// additionalPrinterColumns (set by package resources; nil skips the check).
+var KnownKind func(name string) bool
 
 type DaemonConfig struct {
 	LogLevel string `yaml:"logLevel,omitempty"` // debug|info|warn|error

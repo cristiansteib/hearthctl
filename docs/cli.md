@@ -21,7 +21,7 @@ root.
 | Command | Purpose |
 |---|---|
 | `hearthctl api-resources` | list kinds, short names, read-only or not |
-| `hearthctl get <kind> [name] [-o table\|wide\|yaml\|json]` | list, or show one. `-o yaml` prints applyable YAML (several objects as `---` documents); `-o json`/`--json` a `List` |
+| `hearthctl get <kind> [name] [-o table\|wide\|yaml\|json\|custom-columns=…\|jsonpath=…]` | list, or show one. `-o yaml` prints applyable YAML (several objects as `---` documents); `-o json`/`--json` a `List`; `custom-columns` and `jsonpath` work as in kubectl (see [Columns](#columns)) |
 | `hearthctl describe <kind> <name>` | spec, status, conditions and recent events of one object |
 | `hearthctl create rec <fqdn> [--zone Z] [--type A\|AAAA] [--ttl N] [--proxied] [--create] [--dry-run]` | add a DNS record. The zone is discovered from your Cloudflare account when `--zone` is omitted. Fails with `conflict` if it exists |
 | `hearthctl patch <kind> <name> -p '<merge patch>' [--dry-run]` | change fields with a JSON merge patch (RFC 7386, JSON or YAML): `-p '{"spec":{"ttl":300}}'`; `null` removes a key |
@@ -76,6 +76,55 @@ $EDITOR rec.yaml && hearthctl apply -f rec.yaml --dry-run && hearthctl apply -f 
 hearthctl patch ctl/ddns -p '{"spec":{"settings":{"interval":"10m"}}}'
 hearthctl get controllers -o yaml | hearthctl apply -f -    # round trip: unchanged
 hearthctl delete rec/old.example.com --dry-run              # prints what delete does not do
+```
+
+### Columns
+
+Table columns work like a CRD's `additionalPrinterColumns`: each one reads the
+object as `get -o json` prints it, through a `jsonPath` or a CEL `expression`, so
+what a table shows is always in the object's `status` or `spec`. `hearthctl
+api-resources --json` lists every kind's columns. A cell with no value shows `-`.
+
+| Field | Meaning |
+|---|---|
+| `name` | header |
+| `jsonPath` | kubectl subset: `.status.phase`, `.spec.labels['a.b']`, `.items[0]`, `.items[*].name`, `.status.conditions[?(@.type=="Ready")].message` |
+| `expression` | CEL over `self` (the object), with `quantity(n)` (`12Mi`), `percent(n)` (`3.1%`), `age(t)` (`5m`) and the CEL strings extension |
+| `type` | `string` (default), `integer`, `number`, `boolean`, `date` (printed as an age) |
+| `format` | for integer and number: `bytes` (`12Mi`) or `percent` |
+| `priority` | `0` is always shown; higher numbers are dropped first when the terminal is narrow (`-o wide` shows all) |
+| `health` | CEL over `self` and `value` (the printed cell) returning `ok`, `info`, `warn`, `bad` or `""`: the cell's and the row's colour |
+| `description`, `minWidth` | documentation; the narrowest the TUI shrinks the column to |
+
+The Controller kind's CPU and Memory columns show the current value and the peak
+since the daemon started in one cell (`0.4% ↑3.1%`, `9.8Mi ↑12Mi`); Restarts reads
+like kubectl's (`1 (5m ago)`).
+
+Add your own in the config file, per kind (name, plural or short name). A column
+named like a built-in one replaces it; the others are added at the end. A bad
+expression or an unknown kind fails config validation.
+
+```yaml
+additionalPrinterColumns:
+  ctl:
+    - name: PID
+      type: integer
+      jsonPath: .status.process.pid
+    - name: CPU time
+      priority: 2
+      expression: 'string(self.status.process.cpuSeconds) + "s"'
+  rec:
+    - name: Desired
+      jsonPath: .status.desired
+      health: 'value == self.status.current ? "" : "warn"'
+```
+
+One-off columns, without touching the config:
+
+```sh
+hearthctl get ctl -o custom-columns=NAME:.metadata.name,PID:.status.process.pid
+hearthctl get ctl ddns -o jsonpath='{.status.process.memoryPeakBytes}'
+hearthctl get rec -o jsonpath='{.items[*].metadata.name}'
 ```
 
 **Consistency.** Every write (apply, patch, create, edit, delete, enable, disable) runs

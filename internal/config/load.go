@@ -1,6 +1,8 @@
 package config
 
 import (
+	"github.com/cristiansteib/hearthctl/internal/columns"
+
 	"bytes"
 	"errors"
 	"fmt"
@@ -111,6 +113,14 @@ func (c *Config) Validate() error {
 	for name := range c.Controllers {
 		if !controllerName.MatchString(name) {
 			return fmt.Errorf("invalid controller name %q (want lowercase letters, digits, '-')", name)
+		}
+	}
+	for kind, cols := range c.AdditionalPrinterColumns {
+		if KnownKind != nil && !KnownKind(kind) {
+			return fmt.Errorf("additionalPrinterColumns.%s: unknown kind (see `hearthctl api-resources`)", kind)
+		}
+		if err := columns.ValidateAll(cols); err != nil {
+			return fmt.Errorf("additionalPrinterColumns.%s: %w", kind, err)
 		}
 	}
 	return nil

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/cristiansteib/hearthctl/internal/columns"
 )
 
 // APIVersion is the only API version. It matches the config file's.
@@ -55,19 +57,11 @@ type Metadata struct {
 	ResourceVersion string `yaml:"resourceVersion,omitempty" json:"resourceVersion,omitempty"`
 }
 
-// Column is one table column, for `get` and the TUI. Priority 0 columns are
-// always shown; higher numbers are dropped first when the terminal is narrow
-// (`get -o wide` shows all).
-type Column struct {
-	Name     string // sentence case, e.g. "In sync"
-	Priority int
-	MinWidth int
-	// Value renders the cell; "" is shown as "-".
-	Value func(Object) string
-	// Health optionally classifies the row for colour: "ok", "info" (in
-	// progress), "warn" (degraded or pending), "bad" (failed) or "".
-	Health func(Object) string
-}
+// Column is one printer column, declared like a CRD's
+// additionalPrinterColumns: a JSONPath or CEL expression over the object's
+// JSON form (what `get -o json` prints), with a type, format, priority and
+// an optional CEL health expression. See package columns.
+type Column = columns.Column
 
 // Kind describes one resource type.
 type Kind struct {
@@ -78,7 +72,9 @@ type Kind struct {
 	ReadOnly    bool     // Event, Secret (values never exposed)
 	Deletable   bool     // DNSRecord: stops managing; never deletes in Cloudflare
 	Creatable   bool     // DNSRecord via apply / `a` in the TUI
-	Columns     []Column
+	// Columns are the kind's printer columns; users add their own with
+	// additionalPrinterColumns in the config file.
+	Columns []Column
 	// Template is the YAML a new object starts from (`a` in the TUI,
 	// `hearthctl create --dry-run`), with comments explaining each field.
 	Template func() string

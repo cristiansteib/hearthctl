@@ -3,65 +3,23 @@ package resources
 import (
 	"context"
 	"fmt"
-	"time"
 
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
-
-// Age renders how long ago t was ("3m", "2h", "5d"); "" for nil/zero.
-func Age(t *time.Time) string {
-	if t == nil || t.IsZero() {
-		return ""
-	}
-	d := time.Since(*t)
-	if d < 0 {
-		d = 0
-	}
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	}
-	return fmt.Sprintf("%dd", int(d.Hours()/24))
-}
-
-func eventStatus(o Object) *EventStatus {
-	st, _ := o.Status.(*EventStatus)
-	if st == nil {
-		return &EventStatus{}
-	}
-	return st
-}
-
-func secretStatus(o Object) *SecretStatus {
-	st, _ := o.Status.(*SecretStatus)
-	if st == nil {
-		return &SecretStatus{}
-	}
-	return st
-}
 
 func init() {
 	RegisterKind(Kind{
 		Name: KindEvent, Plural: "events", ShortNames: []string{"ev"}, ReadOnly: true,
 		Description: "Something a controller did or noticed (newest first, kept by the daemon)",
 		Columns: []Column{
-			{Name: "Age", Priority: 0, MinWidth: 4, Value: func(o Object) string { return Age(o.Metadata.Created) }},
-			{Name: "Kind", Priority: 0, MinWidth: 7, Value: func(o Object) string { return eventStatus(o).Kind },
-				Health: func(o Object) string {
-					if eventStatus(o).Kind == "Warning" {
-						return "warn"
-					}
-					return ""
-				}},
-			{Name: "Controller", Priority: 1, MinWidth: 10, Value: func(o Object) string { return o.Metadata.Owner }},
-			{Name: "Reason", Priority: 0, MinWidth: 12, Value: func(o Object) string { return eventStatus(o).Reason }},
-			{Name: "Message", Priority: 0, MinWidth: 30, Value: func(o Object) string { return eventStatus(o).Message }},
-			{Name: "Name", Priority: 3, MinWidth: 20, Value: func(o Object) string { return o.Metadata.Name }},
+			{Name: "Age", MinWidth: 4, Type: columns.TypeDate, JSONPath: ".metadata.created"},
+			{Name: "Kind", MinWidth: 7, JSONPath: ".status.kind", Health: `value == "Warning" ? "warn" : ""`},
+			{Name: "Controller", Priority: 1, MinWidth: 10, JSONPath: ".metadata.owner"},
+			{Name: "Reason", MinWidth: 12, JSONPath: ".status.reason"},
+			{Name: "Message", MinWidth: 30, JSONPath: ".status.message"},
+			{Name: "Name", Priority: 3, MinWidth: 20, JSONPath: ".metadata.name"},
 		},
 	}, eventHandler{})
 
@@ -69,21 +27,12 @@ func init() {
 		Name: KindSecret, Plural: "secrets", ShortNames: []string{"sec"}, ReadOnly: true,
 		Description: "A stored credential (metadata only; values are never shown). Set with `hearthctl auth`",
 		Columns: []Column{
-			{Name: "Name", Priority: 0, MinWidth: 16, Value: func(o Object) string { return o.Metadata.Name }},
-			{Name: "Status", Priority: 0, MinWidth: 7, Value: func(o Object) string {
-				if secretStatus(o).Present {
-					return "Present"
-				}
-				return "Missing"
-			}, Health: func(o Object) string {
-				if secretStatus(o).Present {
-					return "ok"
-				}
-				return "warn"
-			}},
-			{Name: "Provider", Priority: 1, MinWidth: 10, Value: func(o Object) string { return secretStatus(o).Provider }},
-			{Name: "Source", Priority: 1, MinWidth: 6, Value: func(o Object) string { return secretStatus(o).Source }},
-			{Name: "Age", Priority: 2, MinWidth: 4, Value: func(o Object) string { return Age(secretStatus(o).Modified) }},
+			{Name: "Name", MinWidth: 16, JSONPath: ".metadata.name"},
+			{Name: "Status", MinWidth: 7, Expression: `self.status.present ? "Present" : "Missing"`,
+				Health: `value == "Present" ? "ok" : "warn"`},
+			{Name: "Provider", Priority: 1, MinWidth: 10, JSONPath: ".status.provider"},
+			{Name: "Source", Priority: 1, MinWidth: 6, JSONPath: ".status.source"},
+			{Name: "Age", Priority: 2, MinWidth: 4, Type: columns.TypeDate, JSONPath: ".status.modified"},
 		},
 	}, secretHandler{})
 }

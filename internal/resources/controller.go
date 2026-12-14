@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
@@ -29,116 +30,30 @@ func init() {
 		Name: KindController, Plural: "controllers", ShortNames: []string{"ctl"},
 		Description: "A feature of hearthctl (ddns, selfupdate): on/off, dry-run and its settings",
 		Columns: []Column{
-			{Name: "Name", Priority: 0, MinWidth: 12, Value: func(o Object) string { return o.Metadata.Name }},
-			{Name: "Status", Priority: 0, MinWidth: 9, Value: controllerPhase, Health: controllerHealth},
-			{Name: "CPU", Priority: 1, MinWidth: 5, Value: processValue(func(p *ProcessStatus) string { return Percent(p.CPUPercent) })},
-			{Name: "CPU peak", Priority: 2, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return Percent(p.CPUPeakPercent) })},
-			{Name: "Memory", Priority: 1, MinWidth: 6, Value: processValue(func(p *ProcessStatus) string { return Bytes(p.MemoryBytes) })},
-			{Name: "Mem peak", Priority: 2, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return Bytes(p.MemoryPeakBytes) })},
-			{Name: "Enabled", Priority: 1, MinWidth: 7, Value: func(o Object) string { return yesNo(SpecValue(o, "enabled") == "true") }},
-			{Name: "Dry-run", Priority: 2, MinWidth: 7, Value: func(o Object) string { return yesNo(SpecValue(o, "dryRun") == "true") }},
-			{Name: "Failures", Priority: 3, MinWidth: 8, Value: func(o Object) string {
-				if st, ok := o.Status.(*ControllerStatus); ok && st != nil {
-					return fmt.Sprint(st.ConsecutiveFailures)
-				}
-				return ""
-			}},
-			{Name: "Restarts", Priority: 3, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return fmt.Sprint(p.Restarts) }),
-				Health: func(o Object) string {
-					if st, ok := o.Status.(*ControllerStatus); ok && st != nil && st.Process != nil && st.Process.Restarts > 0 {
-						return "warn"
-					}
-					return ""
-				}},
-			{Name: "Last success", Priority: 2, MinWidth: 12, Value: func(o Object) string {
-				if st, ok := o.Status.(*ControllerStatus); ok && st != nil {
-					return Age(st.LastSuccessTime)
-				}
-				return ""
-			}},
-			{Name: "Message", Priority: 4, MinWidth: 20, Value: controllerMessage},
+			{Name: "Name", JSONPath: ".metadata.name", MinWidth: 12},
+			{Name: "Status", MinWidth: 9,
+				Expression: `has(self.status) ? self.status.phase : (self.spec.enabled ? "Unknown" : "Disabled")`,
+				Health:     phaseHealth},
+			{Name: "CPU", Priority: 1, MinWidth: 10, Description: "CPU now ↑peak, percent of one core",
+				Expression: `percent(self.status.process.cpuPercent) + " ↑" + percent(self.status.process.cpuPeakPercent)`},
+			{Name: "Memory", Priority: 1, MinWidth: 11, Description: "Resident memory now ↑peak",
+				Expression: `quantity(self.status.process.memoryBytes) + " ↑" + quantity(self.status.process.memoryPeakBytes)`},
+			{Name: "Restarts", Priority: 2, MinWidth: 8, Description: "Process restarts (and how long ago the last one was)",
+				Expression: `self.status.process.restarts == 0 ? "0" : string(self.status.process.restarts) + " (" + age(self.status.process.startedAt) + " ago)"`,
+				Health:     `value == "0" ? "" : "warn"`},
+			{Name: "Last success", Priority: 2, MinWidth: 12, Type: columns.TypeDate, JSONPath: ".status.lastSuccessTime"},
+			{Name: "Dry-run", Priority: 3, Type: columns.TypeBoolean, JSONPath: ".spec.dryRun"},
+			{Name: "Failures", Priority: 3, Type: columns.TypeInteger, JSONPath: ".status.consecutiveFailures",
+				Health: `value == "0" ? "" : "warn"`},
+			{Name: "Message", Priority: 1, MinWidth: 20,
+				Expression: `has(self.status.lastError) ? self.status.lastError : self.status.conditions.filter(c, c.type == "Ready" && has(c.message)).map(c, c.message).join(", ")`},
 		},
 	}, controllerHandler{})
 }
 
-// processValue formats a figure of the controller's process, or "-" when it
-// is not running in one (disabled, or the daemon is down).
-func processValue(f func(*ProcessStatus) string) func(Object) string {
-	return func(o Object) string {
-		if st, ok := o.Status.(*ControllerStatus); ok && st != nil && st.Process != nil {
-			return f(st.Process)
-		}
-		return "-"
-	}
-}
-
-// Percent formats a CPU share of one core.
-func Percent(p float64) string {
-	if p < 10 {
-		return fmt.Sprintf("%.1f%%", p)
-	}
-	return fmt.Sprintf("%.0f%%", p)
-}
-
-// Bytes formats a size in binary units, kubectl style (12Mi).
-func Bytes(n uint64) string {
-	const k = 1024
-	units := []string{"", "Ki", "Mi", "Gi", "Ti"}
-	v, i := float64(n), 0
-	for v >= k && i < len(units)-1 {
-		v /= k
-		i++
-	}
-	if v < 10 && i > 0 {
-		return fmt.Sprintf("%.1f%s", v, units[i])
-	}
-	return fmt.Sprintf("%.0f%s", v, units[i])
-}
-
-func yesNo(b bool) string {
-	if b {
-		return "yes"
-	}
-	return "no"
-}
-
-func controllerPhase(o Object) string {
-	if st, ok := o.Status.(*ControllerStatus); ok && st != nil {
-		return st.Phase
-	}
-	if SpecValue(o, "enabled") == "true" {
-		return "Unknown"
-	}
-	return string(runtime.PhaseDisabled)
-}
-
-func controllerHealth(o Object) string {
-	switch controllerPhase(o) {
-	case string(runtime.PhaseReady):
-		return "ok"
-	case string(runtime.PhaseStarting), "Unknown":
-		return "info"
-	case string(runtime.PhaseDegraded):
-		return "warn"
-	case string(runtime.PhaseFailed):
-		return "bad"
-	}
-	return ""
-}
-
-func controllerMessage(o Object) string {
-	st, ok := o.Status.(*ControllerStatus)
-	if !ok || st == nil {
-		return ""
-	}
-	if st.LastError != "" {
-		return st.LastError
-	}
-	if c, ok := st.Condition(runtime.ConditionReady); ok {
-		return c.Message
-	}
-	return ""
-}
+// phaseHealth colours a controller phase: Ready is ok, Starting and
+// Unknown are in progress, Degraded is a warning and Failed an error.
+const phaseHealth = `value == "Ready" ? "ok" : value in ["Starting", "Unknown"] ? "info" : value == "Degraded" ? "warn" : value == "Failed" ? "bad" : ""`
 
 type controllerHandler struct{}
 

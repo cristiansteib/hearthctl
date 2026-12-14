@@ -12,6 +12,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/cristiansteib/hearthctl/internal/api"
+	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/resources"
 )
 
@@ -24,6 +25,9 @@ type APIResource struct {
 	Creatable   bool     `json:"creatable"`
 	Deletable   bool     `json:"deletable"`
 	Description string   `json:"description"`
+	// PrinterColumns are the table columns, the config's
+	// additionalPrinterColumns included.
+	PrinterColumns []resources.Column `json:"printerColumns"`
 }
 
 // APIResourcesOutput is the JSON shape of `api-resources`.
@@ -94,7 +98,7 @@ func newAPIResourcesCmd(e *cliEnv) *cobra.Command {
 				}
 				out.Resources = append(out.Resources, APIResource{
 					Name: k.Plural, Kind: k.Name, ShortNames: sn, ReadOnly: k.ReadOnly,
-					Creatable: k.Creatable, Deletable: k.Deletable, Description: k.Description,
+					Creatable: k.Creatable, Deletable: k.Deletable, Description: k.Description, PrinterColumns: k.Columns,
 				})
 			}
 			return e.p().emit(out, func(w io.Writer) {
@@ -131,8 +135,8 @@ func resourceTable(w io.Writer, k resources.Kind, objs []resources.Object, wide 
 		rows := make([][]string, 0, len(objs))
 		for _, o := range objs {
 			r := make([]string, len(cs))
-			for i, c := range cs {
-				r[i] = dash(c.Value(o))
+			for i, c := range resources.Cells(cs, o) {
+				r[i] = dash(c.Text)
 			}
 			rows = append(rows, r)
 		}
@@ -157,6 +161,23 @@ func resourceTable(w io.Writer, k resources.Kind, objs []resources.Object, wide 
 	}
 	h, rows := cells(cols)
 	table(w, h, rows)
+}
+
+// customColumns parses kubectl's custom-columns spec: NAME:.json.path,...
+func customColumns(spec string) ([]resources.Column, error) {
+	var cols []resources.Column
+	for _, part := range strings.Split(spec, ",") {
+		name, path, ok := strings.Cut(part, ":")
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, newErr(api.CodeInvalidArgument, "like -o custom-columns=NAME:.metadata.name,PHASE:.status.phase",
+				"custom column %q: want NAME:<jsonPath>", part)
+		}
+		cols = append(cols, resources.Column{Name: strings.TrimSpace(name), JSONPath: strings.TrimSpace(path)})
+	}
+	if err := columns.ValidateAll(cols); err != nil {
+		return nil, newErr(api.CodeInvalidArgument, "like -o custom-columns=NAME:.metadata.name,PHASE:.status.phase", "%v", err)
+	}
+	return cols, nil
 }
 
 func tableWidth(h []string, rows [][]string) int {
@@ -184,7 +205,9 @@ func newGetCmd(e *cliEnv) *cobra.Command {
 		Example: `  hearthctl get dnsrecords
   hearthctl get dnsrecord home.example.com -o yaml
   hearthctl get rec/home.example.com -o json
-  hearthctl get controllers -o wide`,
+  hearthctl get controllers -o wide
+  hearthctl get ctl -o custom-columns=NAME:.metadata.name,PID:.status.process.pid
+  hearthctl get ctl ddns -o jsonpath='{.status.process.memoryPeakBytes}'`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: e.runE(func(cmd *cobra.Command, args []string) error {
 			kind, name, err := splitRef(args, false)
@@ -229,10 +252,37 @@ func newGetCmd(e *cliEnv) *cobra.Command {
 				resourceTable(e.out, k, objs, format == "wide")
 				return nil
 			}
-			return newErr(api.CodeInvalidArgument, "use -o table, wide, yaml or json", "unknown output format %q", output)
+			if spec, ok := strings.CutPrefix(format, "custom-columns="); ok {
+				cols, err := customColumns(spec)
+				if err != nil {
+					return err
+				}
+				k.Columns = cols
+				resourceTable(e.out, k, objs, true)
+				return nil
+			}
+			if path, ok := strings.CutPrefix(format, "jsonpath="); ok {
+				var v any = resources.NewList(objs)
+				if name != "" {
+					v = objs[0]
+				}
+				d, err := columns.Document(v)
+				if err != nil {
+					return err
+				}
+				s, err := columns.JSONPath(path, d)
+				if err != nil {
+					return newErr(api.CodeInvalidArgument, "like -o jsonpath='{.items[*].metadata.name}'", "%v", err)
+				}
+				fmt.Fprintln(e.out, s)
+				return nil
+			}
+			return newErr(api.CodeInvalidArgument, "use -o table, wide, yaml, json, custom-columns=<NAME>:<jsonPath>,... or jsonpath=<path>",
+				"unknown output format %q", output)
 		}),
 	}
-	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table, wide, yaml or json (--json implies json)")
+	cmd.Flags().StringVarP(&output, "output", "o", "table",
+		"output format: table, wide, yaml, json, custom-columns=<NAME>:<jsonPath>,... or jsonpath=<path> (--json implies json)")
 	return annotate(cmd, "optional", false, "resources.List|resources.Object")
 }
 
