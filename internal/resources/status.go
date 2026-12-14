@@ -38,7 +38,8 @@ type ControllerStatus struct {
 }
 
 // ProcessStatus is a controller process's CPU (percent of one core) and
-// memory (resident bytes), each with its peak since the daemon started.
+// memory (PSS bytes: private plus a share of shared pages), each with its
+// peak since the daemon started.
 type ProcessStatus struct {
 	PID             int       `yaml:"pid" json:"pid"`
 	StartedAt       time.Time `yaml:"startedAt" json:"startedAt"`

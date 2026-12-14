@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -181,8 +182,15 @@ func (h *host) handle(m wireMsg) error {
 			defer func() {
 				h.mu.Lock()
 				delete(h.inflight, m.ID)
+				idle := len(h.inflight) == 0
 				h.mu.Unlock()
 				cancel()
+				if idle {
+					// A reconcile's garbage (TLS, HTTP, JSON) is a few MiB the
+					// runtime would otherwise keep for minutes; the process
+					// then idles until the next one, so give it back now.
+					debug.FreeOSMemory()
+				}
 			}()
 			var res Result
 			err := safeCall(h.log, "reconcile", func() (err error) {

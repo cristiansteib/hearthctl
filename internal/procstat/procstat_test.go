@@ -69,7 +69,30 @@ func TestReadSelf(t *testing.T) {
 		t.Skip("no /proc")
 	}
 	s, err := Read("/proc", os.Getpid())
-	if err != nil || s.RSS == 0 || s.HWM < s.RSS {
+	if err != nil || s.RSS == 0 || s.HWM < s.RSS || s.PSS == 0 {
 		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+func TestTrackerPrefersPSS(t *testing.T) {
+	dir := t.TempDir()
+	tr := &Tracker{Proc: dir}
+	tr.Attach(42, false)
+	rollup := func(pssKB int) {
+		b := "00400000-ffffffff ---p 00000000 00:00 0 [rollup]\nRss: 20000 kB\nPss: " + itoa(pssKB) + " kB\nPss_Anon: 3000 kB\n"
+		if err := os.WriteFile(filepath.Join(dir, "42", "smaps_rollup"), []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pss := range []int{9000, 11000, 8000} {
+		writeProc(t, dir, [2]int{1, 1}, 20000, 21000)
+		rollup(pss)
+		if err := tr.Sample(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Memory and its peak are PSS (the kernel's RSS peak is not used).
+	if s, _ := tr.Stats(); s.MemoryBytes != 8000*1024 || s.MemoryPeakBytes != 11000*1024 {
+		t.Fatalf("%+v", s)
 	}
 }

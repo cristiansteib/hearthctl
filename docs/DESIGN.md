@@ -107,9 +107,15 @@ Use `log/slog` for logging; stdlib `net/http` for HTTP.
   signal (the daemon ends them in order by closing stdin) and log to the
   journal through the daemon's stderr. A spec change is applied in the running
   process; only dry-run changes restart it. `check` runs in a throwaway child.
+- Memory: controller processes run with `GOMAXPROCS=1` and `GOGC=50` (they wait
+  on the network and keep a heap of 1–2 MiB) and return freed memory to the OS
+  after each reconcile, as they then idle until the next one.
 - Metrics: the daemon samples each child's `/proc/<pid>/stat` and `status` every
-  2s: CPU (% of one core) and resident memory, with peaks since the daemon
-  started (the kernel's `VmHWM` for memory), CPU seconds and restarts. They are
+  2s: CPU (% of one core) and memory, with peaks since the daemon started,
+  CPU seconds and restarts. Memory is PSS (`smaps_rollup`): private memory plus an
+  equal share of the pages processes share, mostly the hearthctl binary, so the
+  daemon's and its controllers' figures add up to what they really use (RSS would
+  count the binary once per process); RSS is the fallback. They are
   in `status.process` of each Controller, the `CPU`/`Memory` columns of
   `get ctl` and the TUI (now and ↑peak in one cell), and (for the daemon process itself) `Health.process`.
   Never persisted.

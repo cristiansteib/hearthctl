@@ -9,6 +9,8 @@ import (
 	"os"
 	execpkg "os/exec"
 	"os/signal"
+	goruntime "runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -180,6 +182,11 @@ func newControllerHostCmd(e *cliEnv) *cobra.Command {
 			// kills it when the daemon dies). systemd's stop signal reaches the
 			// whole cgroup; ignoring it lets the daemon stop controllers in order.
 			signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			// A controller waits on the network and keeps a small heap: one
+			// CPU and an earlier GC keep its memory close to what it uses
+			// (the host also returns freed memory after each reconcile).
+			goruntime.GOMAXPROCS(1)
+			debug.SetGCPercent(50)
 			out := os.Stdout
 			os.Stdout = os.Stderr // stray prints must never corrupt the protocol
 			return runtime.ServeHost(context.Background(), runtime.HostOptions{

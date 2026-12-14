@@ -1,5 +1,12 @@
 // Package procstat samples a process's CPU and memory use from /proc, and
-// keeps the peaks. It reads two small files per sample and never blocks.
+// keeps the peaks. It reads three small files per sample and never blocks.
+//
+// Memory is the proportional set size (PSS, from smaps_rollup): private
+// memory plus an equal share of pages shared with other processes, such as
+// the hearthctl binary the daemon and its controllers all map. PSS figures
+// add up to what the processes really use together; RSS would count the
+// shared binary once per process. Where smaps_rollup cannot be read, RSS is
+// used instead.
 package procstat
 
 import (
@@ -35,9 +42,18 @@ type Stats struct {
 type Sample struct {
 	CPUTicks uint64 // utime + stime
 	RSS, HWM uint64 // bytes; HWM is the kernel's peak RSS for the process
+	PSS      uint64 // bytes; 0 when smaps_rollup is not readable
 }
 
-// Read reads /proc/<pid>/stat and /proc/<pid>/status.
+// Memory is the figure reported: PSS, or RSS when PSS is unknown.
+func (s Sample) Memory() uint64 {
+	if s.PSS > 0 {
+		return s.PSS
+	}
+	return s.RSS
+}
+
+// Read reads /proc/<pid>/stat, status and smaps_rollup.
 func Read(proc string, pid int) (Sample, error) {
 	var s Sample
 	b, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", proc, pid))
@@ -79,7 +95,25 @@ func Read(proc string, pid int) (Sample, error) {
 			s.HWM = n * 1024
 		}
 	}
+	if b, err := os.ReadFile(fmt.Sprintf("%s/%d/smaps_rollup", proc, pid)); err == nil {
+		s.PSS = kBField(b, "Pss")
+	}
 	return s, nil
+}
+
+// kBField returns the "<name>: <n> kB" line of b in bytes (0 if absent).
+func kBField(b []byte, name string) uint64 {
+	for line := range strings.SplitSeq(string(b), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok || k != name {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+		if err == nil {
+			return n * 1024
+		}
+	}
+	return 0
 }
 
 // Tracker follows one process at a time (Attach a new one after a restart)
@@ -157,8 +191,14 @@ func (t *Tracker) Sample() error {
 		}
 	}
 	t.st.CPUSeconds = t.base + float64(s.CPUTicks)/clockTicks
-	t.st.MemoryBytes = s.RSS
-	t.st.MemoryPeakBytes = max(t.st.MemoryPeakBytes, s.HWM, s.RSS)
+	t.st.MemoryBytes = s.Memory()
+	// The kernel keeps the exact RSS peak (VmHWM) but no PSS peak: with
+	// PSS the peak is the highest sample.
+	peak := s.Memory()
+	if s.PSS == 0 {
+		peak = max(s.HWM, s.RSS)
+	}
+	t.st.MemoryPeakBytes = max(t.st.MemoryPeakBytes, peak)
 	t.last, t.lastAt = s, now
 	return nil
 }

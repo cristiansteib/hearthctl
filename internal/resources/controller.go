@@ -36,7 +36,7 @@ func init() {
 				Health:     phaseHealth},
 			{Name: "CPU", Priority: 1, MinWidth: 10, Description: "CPU now ↑peak, percent of one core",
 				Expression: `percent(self.status.process.cpuPercent) + " ↑" + percent(self.status.process.cpuPeakPercent)`},
-			{Name: "Memory", Priority: 1, MinWidth: 11, Description: "Resident memory now ↑peak",
+			{Name: "Memory", Priority: 1, MinWidth: 11, Description: "Memory now ↑peak: private memory plus a fair share of what is shared (PSS)",
 				Expression: `quantity(self.status.process.memoryBytes) + " ↑" + quantity(self.status.process.memoryPeakBytes)`},
 			{Name: "Restarts", Priority: 2, MinWidth: 8, Description: "Process restarts (and how long ago the last one was)",
 				Expression: `self.status.process.restarts == 0 ? "0" : string(self.status.process.restarts) + " (" + age(self.status.process.startedAt) + " ago)"`,
