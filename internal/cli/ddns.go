@@ -463,7 +463,7 @@ func (e *cliEnv) ddnsCheckInProcess(ctx context.Context) (runtime.ControllerStat
 	status := runtime.NewMemoryStatus(ddns.Name, reg.Description)
 	ctl := ddns.New(runtime.Deps{Log: log.With("controller", ddns.Name), Status: status, Secrets: e.store(), StateDir: stateDir, DryRun: true})
 	if err := ctl.Configure(func(v any) error { return config.DecodeSpec(cc, v) }); err != nil {
-		return runtime.ControllerStatus{}, nil, newErr(api.CodeInvalidArgument, "add records with `hearthctl ddns add-record <fqdn> --zone <zone>`", "invalid ddns spec: %v", err)
+		return runtime.ControllerStatus{}, nil, newErr(api.CodeInvalidArgument, "add records with `hearthctl ddns add-record <fqdn>`", "invalid ddns spec: %v", err)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()

@@ -303,7 +303,7 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 	}
 	out.NextSteps = append(out.NextSteps,
 		"hearthctl auth cloudflare          # store the Cloudflare API token (no sudo needed)",
-		"hearthctl ddns add-record <fqdn> --zone <zone>",
+		"hearthctl ddns add-record <fqdn>    # zone is found automatically",
 		"hearthctl ddns check && hearthctl controller enable ddns",
 		"hearthctl status",
 	)
