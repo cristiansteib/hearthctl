@@ -9,5 +9,8 @@
     "@semantic-release/exec": "8.0.0",
     "@semantic-release/github": "13.0.0",
     "conventional-changelog-conventionalcommits": "10.4.1"
+  },
+  "overrides": {
+    "@semantic-release/npm": "file:./stub-npm-plugin"
   }
 }

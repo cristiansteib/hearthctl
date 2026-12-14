@@ -1,0 +1,8 @@
+{
+  "name": "@semantic-release/npm",
+  "version": "0.0.0-unused",
+  "private": true,
+  "description": "Empty stand-in: hearthctl does not publish to npm (.releaserc.json lists its plugins explicitly), so semantic-release's default npm plugin, and the npm CLI it bundles, are never installed.",
+  "type": "module",
+  "main": "index.js"
+}
