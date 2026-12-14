@@ -229,7 +229,7 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 					tok, err := e.store().Get(secrets.CloudflareToken)
 					switch {
 					case errors.Is(err, fs.ErrPermission):
-						st.VerifyError = "not verified: the token is readable only by the daemon (use `hearthctl ddns check` to test it end to end)"
+						st.VerifyError = "not verified: the token is readable only by the daemon (use `hearthctl check ddns` to test it end to end)"
 					case err != nil:
 						return err
 					default:

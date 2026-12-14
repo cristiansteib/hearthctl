@@ -1,0 +1,40 @@
+ hearthctl v0.1.0   raspberrypi   daemon up 3h   ip 198.51.100.20    <:> command  <?> help      <y> yaml  <a> add          <r> reconcile   ◝
+ ddns Ready   selfupdate Ready                                       </> filter   <d> describe  <e> edit  <ctrl-d> delete                 
+┌─────────────────────────────────────────────────────────── DNSRecords(all)[3] ───────────────────────────────────────────────────────────┐
+│ Name                  Type  Zone          Current          In sync   Age                                                                 │
+│▌vpn.example.com       A     example.com   203.0.113.7      yes        3h                                                                 │
+│ nas.home.example.com  A     example.com   203.0.113.7      yes        2d                                                                 │
+│ ipv6.example.org      AAAA  example.org   2001:db8::7      no        12m                                                                 │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <dnsrecords>

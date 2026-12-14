@@ -175,7 +175,7 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatalf("%v waited=%v", err, b.waited)
 	}
 	e := apiErr(t, func() error { _, err := c.Reconcile(ctx, "off", ReconcileRequest{}); return err }())
-	if e.Code != CodeInvalidArgument || e.Hint != "hearthctl controller enable off" {
+	if e.Code != CodeInvalidArgument || e.Hint != "hearthctl enable off" {
 		t.Fatalf("%+v", e)
 	}
 	if e := apiErr(t, func() error { _, err := c.Reconcile(ctx, "slow", ReconcileRequest{}); return err }()); e.Code != CodeTimeout {

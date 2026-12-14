@@ -1,0 +1,24 @@
+ hearthctl v0.1.0   raspberrypi   daemon up 3h   ip 198.51.100.20              ◝
+ ddns Ready   selfupdate Ready                                                
+┌────────────────────── YAML(dnsrecords/vpn.example.com) ──────────────────────┐
+│  1 apiVersion: hearthctl/v1                                                  │
+│  2 kind: DNSRecord                                                           │
+│  3 metadata:                                                                 │
+│  4   name: vpn.example.com                                                   │
+│  5   owner: ddns                                                             │
+│  6 spec:                                                                     │
+│  7   zone: example.com                                                       │
+│  8   type: A                                                                 │
+│  9 status:                                                                   │
+│ 10   age: 3h                                                                 │
+│ 11   current: 203.0.113.7                                                    │
+│ 12   inSync: "yes"                                                           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ <dnsrecords> <yaml>

@@ -165,16 +165,17 @@ func newRoot(e *cliEnv) *cobra.Command {
 	pf.BoolVar(&e.yes, "yes", false, "assume yes / never prompt")
 	pf.StringVar(&e.logLevel, "log-level", "", "log level: debug|info|warn|error (default from config)")
 
-	ctl := newControllerCmd(e)
-	cfg := newConfigCmd(e)
-	au := newAuthCmd(e)
-	dd := newDDNSCmd(e)
+	daemon := newDaemonCmd(e)
+	daemon.Hidden = true // run by systemd
 	root.AddCommand(
-		newVersionCmd(e), newSchemaCmd(e, root), newDaemonCmd(e), newStatusCmd(e),
-		ctl, newEventsCmd(e), cfg, au, dd, newUICmd(e),
+		// kubectl-style resource verbs
+		newGetCmd(e), newDescribeCmd(e), newCreateCmd(e), newApplyCmd(e), newPatchCmd(e), newEditCmd(e),
+		newDeleteCmd(e), newAPIResourcesCmd(e),
+		newToggleCmd(e, true), newToggleCmd(e, false), newReconcileCmd(e), newCheckCmd(e), newLogsCmd(e),
+		// host and tooling
+		newStatusCmd(e), newAuthCmd(e), newConfigCmd(e), newTUICmd(e),
+		newInstallCmd(e), newUninstallCmd(e), newSelfUpdateCmd(e),
+		newMCPCmd(e), newSkillCmd(e), newSchemaCmd(e, root), newVersionCmd(e), daemon,
 	)
-	root.AddCommand(newInstallCmd(e), newUninstallCmd(e))
-	root.AddCommand(newSelfUpdateCmd(e))
-	root.AddCommand(newMCPCmd(e))
 	return root
 }

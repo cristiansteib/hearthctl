@@ -42,14 +42,14 @@ That is the last time you need sudo. (Log out and back in once, so your new
 2. Tell it which name to keep up to date. The zone is found automatically.
 
    ```sh
-   hearthctl ddns add-record home.example.com
-   hearthctl ddns check      # dry run: shows what would change, changes nothing
+   hearthctl create rec home.example.com
+   hearthctl check ddns      # dry run: shows what would change, changes nothing
    ```
 
 3. Turn it on.
 
    ```sh
-   hearthctl controller enable ddns
+   hearthctl enable ddns
    ```
 
 ## What it takes care of
@@ -70,16 +70,23 @@ That is the last time you need sudo. (Log out and back in once, so your new
 
 ## See it at a glance
 
+Everything it manages is a resource you can `get`, `describe`, `patch`, `edit` or
+`apply`, the way `kubectl` works.
+
+
 ```sh
 hearthctl status    # health of everything
-hearthctl ui        # a live terminal dashboard
+hearthctl get rec   # your DNS records: zone, current IP, in sync or not
+hearthctl tui       # a live terminal UI, k9s-style
 ```
 
 ## Works with your AI agents
 
 Every command takes `--json` and returns clear exit codes. Each feature is also its own
 small MCP server, so an agent only sees the tools it needs: `hearthctl mcp serve ddns`,
-or over SSH, `ssh pi hearthctl mcp serve ddns`. No tool ever handles a secret. See
+or over SSH, `ssh pi hearthctl mcp serve ddns`. No tool ever handles a secret.
+`hearthctl skill install` (run for you by `sudo hearthctl install` when you use Claude
+Code) adds a short agent skill that teaches your agent the safe way to drive hearthctl. See
 [docs/agents.md](docs/agents.md).
 
 ## Questions people ask

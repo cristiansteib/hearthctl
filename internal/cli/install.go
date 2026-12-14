@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -88,7 +89,9 @@ type Installer struct {
 	// Has reports whether a command is available.
 	Has func(name string) bool
 
-	LookupUser  func(name string) (uid, gid int, ok bool)
+	LookupUser func(name string) (uid, gid int, ok bool)
+	// LookupHome returns a user's home directory (nil: the agent-skill step is skipped).
+	LookupHome  func(name string) (home string, ok bool)
 	LookupGroup func(name string) (gid int, ok bool)
 	// Chown and Owner work on an open file or directory (fchown/fstat), never
 	// on a path that could be swapped for a symlink in between.
@@ -115,6 +118,13 @@ func newSystemInstaller(version string) *Installer {
 			uid, e1 := strconv.Atoi(u.Uid)
 			gid, e2 := strconv.Atoi(u.Gid)
 			return uid, gid, e1 == nil && e2 == nil
+		},
+		LookupHome: func(name string) (string, bool) {
+			u, err := user.Lookup(name)
+			if err != nil || u.HomeDir == "" {
+				return "", false
+			}
+			return u.HomeDir, true
 		},
 		LookupGroup: func(name string) (int, bool) {
 			g, err := user.LookupGroup(name)
@@ -295,6 +305,11 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 		out.Started = true
 	}
 
+	// 6. agent skill for admins who use Claude Code (never written as root).
+	for _, adm := range admins {
+		steps.add(in.ensureAgentSkill(ctx, adm))
+	}
+
 	if len(added) > 0 {
 		out.NextSteps = append(out.NextSteps, fmt.Sprintf("%s: log out and back in (or run `newgrp %s`) so the new %s group membership takes effect", strings.Join(added, ", "), ServiceUser, ServiceUser))
 	}
@@ -303,8 +318,8 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 	}
 	out.NextSteps = append(out.NextSteps,
 		"hearthctl auth cloudflare          # store the Cloudflare API token (no sudo needed)",
-		"hearthctl ddns add-record <fqdn>    # zone is found automatically",
-		"hearthctl ddns check && hearthctl controller enable ddns",
+		"hearthctl create rec <fqdn>         # zone is found automatically",
+		"hearthctl check ddns && hearthctl enable ddns",
 		"hearthctl status",
 	)
 	return out, nil
@@ -928,4 +943,51 @@ func renderNext(w io.Writer, steps []string) {
 	for _, s := range steps {
 		fmt.Fprintf(w, "  %s\n", s)
 	}
+}
+
+// ensureAgentSkill installs the agent skill for an admin whose home has a
+// ~/.claude directory, by running `hearthctl skill install` as that user
+// (runuser, else su): root never writes into a user's home. Failures are
+// reported in the action, never fatal.
+func (in *Installer) ensureAgentSkill(ctx context.Context, adm string) InstallAction {
+	act := InstallAction{Step: "agent-skill", Target: adm}
+	if in.LookupHome == nil {
+		act.Detail = "skipped: home directory unknown"
+		return act
+	}
+	home, ok := in.LookupHome(adm)
+	if !ok {
+		act.Detail = "skipped: home directory unknown"
+		return act
+	}
+	fi, err := os.Lstat(in.p(filepath.Join(home, ".claude")))
+	switch {
+	case err != nil:
+		act.Detail = "skipped: no ~/.claude (run `hearthctl skill install` as " + adm + " to add it)"
+		return act
+	case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
+		act.Detail = "skipped: ~/.claude is not a plain directory (run `hearthctl skill install --dir ...` as " + adm + ")"
+		return act
+	}
+	argv, ok := asUserArgv(in.Has, adm, installBinPath, "skill", "install", "--json", "--user", adm)
+	if !ok {
+		act.Detail = "skipped: neither runuser nor su found"
+		return act
+	}
+	out, err := in.Run(ctx, argv[0], argv[1:]...)
+	if err != nil {
+		act.Detail = "failed: " + strings.TrimSpace(err.Error()+" "+string(out))
+		return act
+	}
+	var res SkillInstallOutput
+	if json.Unmarshal(out, &res) == nil && res.Path != "" {
+		act.Changed = res.Changed
+		act.Detail = "up to date: " + res.Path
+		if res.Changed {
+			act.Detail = "installed " + res.Path
+		}
+		return act
+	}
+	act.Detail = strings.TrimSpace(string(out))
+	return act
 }

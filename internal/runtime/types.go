@@ -49,7 +49,7 @@ type RetryAfterError interface{ RetryAfter() time.Duration }
 type Controller interface {
 	// Name is the stable identifier used in config, CLI and API (e.g. "ddns").
 	Name() string
-	// Description is a one-line human summary shown in `hearthctl controller list`.
+	// Description is a one-line human summary shown in `hearthctl get controllers`.
 	Description() string
 	// Configure validates and applies the controller's spec. decode unmarshals
 	// the raw spec into the controller's own struct. Called before Start and on

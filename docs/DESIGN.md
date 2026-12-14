@@ -28,7 +28,7 @@ public IP). Next: **backups**. Features are opt-in; a disabled controller costs 
 ```
 hearthctl daemon        # controller manager, run by systemd (Type=notify, watchdog)
 hearthctl <command>     # CLI, talks to daemon over Unix socket, edits config file
-hearthctl ui            # TUI (Bubble Tea), a client of the same API + config
+hearthctl tui           # TUI (Bubble Tea), a client of the same API + config
 ```
 
 ## Layout and package ownership
@@ -145,7 +145,7 @@ Reconcile (key = DefaultKey; one pass handles all records):
    active zone with that name → `AmbiguousZone` (no writes). 0 records found → create if `create: true` else condition `RecordMissing`.
    >1 found → refuse (`AmbiguousRecord`), never pick one.
 3. **Converge**: if content differs → PATCH content only (do not touch proxied/ttl
-   unless creating). Then GET again and verify. DryRun → only report "would update"; pending writes leave the controller Ready (reason DryRun, "N of M records would change"), so `ddns check` exits 0 and lists them.
+   unless creating). Then GET again and verify. DryRun → only report "would update"; pending writes leave the controller Ready (reason DryRun, "N of M records would change"), so `check ddns` exits 0 and lists them.
 4. Status details: per record {name, type, zone, recordId, current, desired,
    inSync, lastChanged, lastError}; observed IPs with which sources agreed.
    Events on change: Normal "Updated home.example.com A 1.2.3.4 -> 5.6.7.8".
@@ -158,7 +158,7 @@ Reconcile (key = DefaultKey; one pass handles all records):
 - Cloudflare calls: ≤ 1 GET+list per record per reconcile; if IP unchanged since last
   successful verify and last verify < 1h ago, skip the API reads (cheap fast path),
   but always do a full verify at least hourly (drift from manual edits). The fast path
-  is skipped when `Request.Reason` is `manual` (`controller reconcile`, API trigger) or
+  is skipped when `Request.Reason` is `manual` (`reconcile`, API trigger) or
   `config` (spec changed): a human who edited DNS by hand and then reconciles must see
   the truth. The manager passes `manual` for `Trigger` and re-queues the next run with
   `resync` (never carrying `manual`/`config` forward); when requests coalesce in the work
@@ -169,7 +169,7 @@ Reconcile (key = DefaultKey; one pass handles all records):
 - Zone discovery: `GET /v1/providers/cloudflare/zones` (daemon reads the stored token and
   calls `ListZones`) returns `[{id,name,status}]`. No token: `not_found`, hint
   `hearthctl auth cloudflare`. Cloudflare rejects the token: `permission_denied`, same
-  hint. `ddns add-record <fqdn>` without `--zone` picks the longest zone name that is a
+  hint. `create rec <fqdn>` without `--zone` (a DNSRecord with an empty `spec.zone`) picks the longest zone name that is a
   label-aligned suffix of the fqdn (case-insensitive, trailing dot ignored;
   `ddns.MatchZone`); an already-managed record keeps its zone without a lookup. With the
   daemon down it lists zones directly when running as root with a readable token,
@@ -207,29 +207,84 @@ Global flags: `--json`, `--config`, `--socket`, `--yes` (assume yes / non-intera
 document on stdout (success: the object; failure: `{"error":{code,message,hint}}`),
 logs only on stderr. Exit codes: 0 ok, 1 internal, 2 invalid argument/usage,
 3 not found, 4 unavailable (daemon down), 5 permission denied, 6 timeout,
-7 not ready (`status --check`, `status --wait-ready <dur>` timing out, `ddns check` not in sync).
+7 not ready (`status --check`, `status --wait-ready <dur>` timing out, `check` not in sync),
+8 conflict (stale `metadata.resourceVersion`, or `create` of an existing object).
 
 ```
-hearthctl version
-hearthctl schema                                 # machine-readable command tree (always JSON)
-hearthctl daemon [--dry-run]
-hearthctl status [--check] [--wait-ready 2m]    # health + all controllers; --check → exit 7 unless all Ready
-hearthctl controller list
-hearthctl controller enable <name> [--dry-run]   # edits config; daemon reloads via fsnotify
-hearthctl controller disable <name>
-hearthctl controller describe <name>             # status + conditions + details + recent events
-hearthctl controller reconcile <name> [--wait 30s]
-hearthctl events [--controller ddns] [--limit 50]
+hearthctl api-resources                          # kinds, short names, read-only or not
+hearthctl get <kind> [name] [-o table|wide|yaml|json]
+hearthctl describe <kind> <name>                 # spec + status + conditions + recent events
+hearthctl create rec <fqdn> [--zone Z] [--type A|AAAA] [--ttl N] [--proxied] [--create] [--dry-run]
+hearthctl patch <kind> <name> -p '<merge patch>' [--type merge] [--dry-run]   # RFC 7386
+hearthctl apply -f <file|-> [--dry-run]          # multi-doc, all-or-nothing
+hearthctl edit <kind> <name>                     # $VISUAL/$EDITOR, error re-open loop (TTY only)
+hearthctl delete <kind> <name> [--dry-run] [--resource-version V]
+hearthctl enable|disable <controller>            # sugar for patch spec.enabled
+hearthctl reconcile <kind>/<name> [--wait 30s]   # a controller, or the owner of an object (daemon)
+hearthctl check [controller]                     # dry-run reconcile; default: enabled controllers + ddns
+hearthctl logs [-f] [-n N] [--since T]           # journalctl -u hearthctl (argv, no shell)
+hearthctl status [--check] [--wait-ready 2m]     # health + all controllers; --check → exit 7 unless all Ready
+hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]... | status | remove cloudflare
 hearthctl config path | show | validate | init   # init writes a commented default config
-hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]...
-hearthctl auth status
-hearthctl auth remove cloudflare
-hearthctl ddns add-record <fqdn> [--zone <zone>] [--type A|AAAA] [--create] [--proxied]   # zone discovered when omitted
-hearthctl ddns remove-record <fqdn> [--type A]   # stops managing; never deletes in Cloudflare
-hearthctl ddns set --interval 5m --ipv4=true --ipv6=false --quorum 2
-hearthctl ddns check                             # one-shot, in-process, dry-run reconcile; works without daemon
-hearthctl ui
+hearthctl tui
+hearthctl install | uninstall | self-update      # root
+hearthctl mcp serve|list|config ; skill print|path|install ; schema ; version
+hearthctl daemon [--dry-run]                     # hidden; run by systemd
 ```
+
+Every object is named `<kind> <name>` or `<kind>/<name>`. There are no per-feature
+command groups: a feature exposes resource kinds (see [Resources](#resources)).
+
+## Resources
+
+The CLI, TUI and MCP servers work on Kubernetes-style objects:
+
+```yaml
+apiVersion: hearthctl/v1
+kind: DNSRecord
+metadata: {name: home.example.com, owner: ddns, resourceVersion: 776bf05a39c34055}
+spec: {zone: example.com, type: A, proxied: false, ttl: 0, create: false}
+status: {inSync: true, current: 1.2.3.4, recordId: ...}   # read-only, from the daemon
+```
+
+Objects are views: `spec` lives in `config.yaml` (edited in place, comments kept),
+`status` comes from the daemon (empty when it is down). Kinds: `Controller` (ctl;
+spec `enabled`, `dryRun`, `settings` = the controller spec minus keys other kinds own),
+`DNSRecord` (rec; registered by the ddns package, owns `controllers.ddns.spec.records`),
+`Event` (ev, read-only), `Secret` (sec, read-only, metadata only, never values).
+
+Contract (`internal/resources`, `types.go` frozen, additive changes only):
+`NewStore(StoreOptions)` with `List/Get/Apply/Delete/DeleteVersion/Create/Kinds`;
+`RegisterKind(Kind, Handler)` where `Handler` has `List(ctx, env)`,
+`Apply(ctx, env, doc, obj)`, `Delete(ctx, env, doc, name)` and may implement
+`Preparer` (work outside the lock, e.g. zone discovery), `Owned` and `SpecKeysOwner`.
+`DecodeObjects` reads multi-document YAML/JSON (and `kind: List`); an unknown field is
+`ErrInvalid` naming its path (`spec.tll: unknown field (allowed: ...)`). Errors:
+`ErrUnknownKind`, `ErrNotFound`, `ErrReadOnly`, `ErrInvalid`, `ErrConflict`.
+
+### Consistency (ACID)
+
+- **Atomicity.** One `apply` (any number of documents), `patch`, `create`, `edit` or
+  `delete` is one `config.Update`: every object is applied to the in-memory tree, then
+  the file is written once (temp file in the same directory, fsync, rename, dir fsync)
+  or not at all. A failure in any document leaves the file and its inode untouched and
+  no temp file behind.
+- **Consistency.** Before writing, the store decodes and validates the spec of every
+  controller the change touched (and every enabled one) with the controller's own
+  `Configure`, the same check the daemon runs on reload. Invalid states are never
+  written.
+- **Isolation.** The whole read-check-modify-write runs under an exclusive `flock` on
+  `<config>.lock`, so concurrent writers from any process serialise. Optimistic
+  concurrency on top: `metadata.resourceVersion` = first 16 hex of
+  sha256(kind, name, spec). It is checked inside the lock; a stale one is `ErrConflict`
+  (CLI code `conflict`, exit 8, hint "re-read with `hearthctl get <kind> <name> -o yaml`,
+  re-apply your change"), and the whole apply is rejected. No resourceVersion means last
+  writer wins. `create` checks absence inside the lock. `patch` retries up to 3 times on
+  conflict unless the patch pins a resourceVersion. `edit` on conflict reopens the
+  current object with the attempted change as `# your change (not applied):` comments.
+- **Durability.** The rename happens after fsync of the file and is followed by fsync
+  of the directory; the daemon picks the change up via fsnotify (the CLI also asks it to
+  reload, best effort).
 
 Config edits (CLI and TUI) go through `config.Update(path, fn)` (the whole read, edit, validate, rename cycle runs under an exclusive `flock` on `<config>.lock`, created 0660 `O_NOFOLLOW` with the config's group, so concurrent edits from several processes all land; `config init --force` goes through `config.WriteValidated`, same lock and same mode/group rules): the file is parsed as a
 `yaml.Node` tree, `fn` mutates it through `Doc` helpers (`SetControllerEnabled`,
@@ -240,10 +295,10 @@ not (yaml.v3). An edit that changes nothing does not rewrite the file.
 
 Commands that only edit config work without the daemon. Commands that need the
 daemon fail with code `unavailable` and hint `sudo systemctl start hearthctl`.
-`ddns check` builds the controller in-process with DryRun=true (great for agents
+`check` builds the controller in-process with DryRun=true when the daemon is down (great for agents
 and for first-time setup).
 
-## TUI (`hearthctl ui`)
+## TUI (`hearthctl tui`)
 
 Screens: Dashboard (health, controllers with phase badges, auto-refresh 2s) →
 Controller detail (conditions, details, events; actions: reconcile now, enable/
@@ -307,7 +362,7 @@ func (m *Manager) Reload() error
 type HealthInfo struct { StartedAt, ConfigLoaded time.Time; ConfigError string; DryRun bool; Running int; SystemdNotify bool; ConfigPath string }
 var ErrUnknownController, ErrControllerDisabled error
 
-func NewMemoryStatus(name, description string) *MemoryStatus // StatusRecorder for in-process use (ddns check)
+func NewMemoryStatus(name, description string) *MemoryStatus // StatusRecorder for in-process use (check)
 func (s *MemoryStatus) Snapshot() ControllerStatus
 
 // internal/api (server.go / client.go)
@@ -393,7 +448,7 @@ Credentials go **through the daemon** so non-root admins never need to read/writ
 credentials dir:
 - API: `GET /v1/secrets` → []secrets.Info ; `PUT /v1/secrets/{name}` body `{"value":"..."}` → secrets.Info ; `DELETE /v1/secrets/{name}`. Name validated; values never returned or logged; body limit 16 KiB. `GET /v1/providers/cloudflare/zones` → `[]api.Zone{id,name,status}` (see "Cloudflare provider + auth").
 - CLI `auth cloudflare|remove|status` use the API when the daemon is reachable. When it is not: if euid==0 write the file directly (symlink-safe; the directory and the new file are fchowned to hearthctl before the rename); otherwise error `unavailable` with hint.
-- `ddns check` when the daemon is reachable runs **in the daemon**: `POST /v1/controllers/{name}/check` → builds a fresh, throwaway instance of the controller with DryRun=true + MemoryStatus, Configure from current config, one Reconcile (60s), returns ControllerStatus (doesn't touch the live controller's status). Falls back to in-process when the daemon is down (works as root or in dev mode).
+- `check <controller>` when the daemon is reachable runs **in the daemon**: `POST /v1/controllers/{name}/check` → builds a fresh, throwaway instance of the controller with DryRun=true + MemoryStatus, Configure from current config, one Reconcile (60s), returns ControllerStatus (doesn't touch the live controller's status). Falls back to in-process when the daemon is down (works as root or in dev mode).
 
 Commands that need root: `install`, `uninstall`, `self-update` (without `--check`). Everything else must work for a group member. New group membership needs a re-login (`newgrp hearthctl`) — `install` prints that.
 

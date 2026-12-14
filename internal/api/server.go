@@ -390,11 +390,11 @@ func (s *Server) fail(w http.ResponseWriter, name string, err error) {
 	)
 	switch {
 	case errors.Is(err, runtime.ErrUnknownController):
-		status, e = http.StatusNotFound, Error{Code: CodeNotFound, Message: fmt.Sprintf("unknown controller %q", name), Hint: "hearthctl controller list"}
+		status, e = http.StatusNotFound, Error{Code: CodeNotFound, Message: fmt.Sprintf("unknown controller %q", name), Hint: "hearthctl get controllers"}
 	case errors.Is(err, runtime.ErrControllerDisabled):
-		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is disabled", name), Hint: "hearthctl controller enable " + name}
+		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is disabled", name), Hint: "hearthctl enable " + name}
 	case errors.Is(err, runtime.ErrControllerNotRunning):
-		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is enabled but not running", name), Hint: "hearthctl controller describe " + name}
+		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is enabled but not running", name), Hint: "hearthctl describe ctl " + name}
 	case errors.Is(err, runtime.ErrInvalidSpec):
 		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: err.Error(), Hint: "hearthctl config validate"}
 	case errors.Is(err, runtime.ErrTooManySecrets):
@@ -408,7 +408,7 @@ func (s *Server) fail(w http.ResponseWriter, name string, err error) {
 	case errors.Is(err, runtime.ErrNoSecrets):
 		status, e = http.StatusServiceUnavailable, Error{Code: CodeUnavailable, Message: err.Error()}
 	case errors.Is(err, runtime.ErrTriggerTimeout), errors.Is(err, context.DeadlineExceeded):
-		status, e = http.StatusGatewayTimeout, Error{Code: CodeTimeout, Message: err.Error(), Hint: "the reconcile is still running; check hearthctl controller describe " + name}
+		status, e = http.StatusGatewayTimeout, Error{Code: CodeTimeout, Message: err.Error(), Hint: "the reconcile is still running; check hearthctl describe ctl " + name}
 	case errors.Is(err, runtime.ErrNotRunning), errors.Is(err, context.Canceled):
 		status, e = http.StatusServiceUnavailable, Error{Code: CodeUnavailable, Message: err.Error()}
 	default:

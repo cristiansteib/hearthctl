@@ -26,7 +26,7 @@ func ctx10() (context.Context, context.CancelFunc) {
 func (d daemonSecrets) Get(name string) ([]byte, error) {
 	b, err := d.file.Get(name)
 	if err != nil && !errors.Is(err, secrets.ErrNotFound) {
-		return nil, newErr(api.CodePermissionDenied, "run `hearthctl ddns check` to test the stored token through the daemon",
+		return nil, newErr(api.CodePermissionDenied, "run `hearthctl check ddns` to test the stored token through the daemon",
 			"the stored token is only readable by the daemon")
 	}
 	return b, err

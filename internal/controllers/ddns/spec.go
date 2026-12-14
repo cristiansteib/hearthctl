@@ -13,7 +13,7 @@ import (
 // Name is the controller name used in config, CLI and API.
 const Name = "ddns"
 
-// Description is shown in `hearthctl controller list`.
+// Description is shown in `hearthctl get controllers`.
 const Description = "Keep Cloudflare DNS records pointed at this host's public IP"
 
 // SourceCloudflareTrace is the special source name for Cloudflare's /cdn-cgi/trace.

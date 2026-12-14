@@ -17,6 +17,7 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/api"
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/ddns"
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/selfupdate"
+	"github.com/cristiansteib/hearthctl/internal/resources"
 )
 
 type result struct {
@@ -74,6 +75,7 @@ func TestExitCodeMapping(t *testing.T) {
 		api.CodePermissionDenied: 5,
 		api.CodeTimeout:          6,
 		CodeNotReady:             7,
+		CodeConflict:             8,
 		api.CodeInternal:         1,
 		"something_else":         1,
 	}
@@ -134,9 +136,14 @@ func TestUnknownCommandAndFlag(t *testing.T) {
 	if r.code != 2 || r.errDoc(t).Hint == "" {
 		t.Fatalf("unknown flag: %+v", r)
 	}
-	r = exec(t, "", "controller", "--json", "bogus")
+	r = exec(t, "", "config", "--json", "bogus")
 	if r.code != 2 {
 		t.Fatalf("unknown subcommand: %+v", r)
+	}
+	for _, gone := range [][]string{{"controller", "list"}, {"ddns", "check"}, {"events"}, {"ui"}} {
+		if r = exec(t, "", append(gone, "--json")...); r.code != 2 {
+			t.Errorf("removed command %v still runs: %+v", gone, r)
+		}
 	}
 	r = exec(t, "", "bogus")
 	if r.code != 2 || r.out != "" || !strings.Contains(r.err, "error:") {
@@ -167,7 +174,7 @@ func TestSchemaCoversEveryCommand(t *testing.T) {
 	var walk func(c *cobra.Command)
 	walk = func(c *cobra.Command) {
 		for _, s := range c.Commands() {
-			if s.Name() == "help" || s.Name() == "completion" {
+			if s.Name() == "help" || s.Name() == "completion" || s.Hidden {
 				continue
 			}
 			path := strings.TrimPrefix(s.CommandPath(), "hearthctl ")
@@ -181,13 +188,18 @@ func TestSchemaCoversEveryCommand(t *testing.T) {
 		}
 	}
 	walk(newRoot(&cliEnv{}))
-	for _, want := range []string{"status", "controller enable", "auth cloudflare", "ddns add-record", "ddns check", "config init", "schema", "ui", "daemon"} {
+	for _, want := range []string{"status", "enable", "auth cloudflare", "create", "check", "patch", "get", "config init", "schema", "tui", "logs"} {
 		if _, ok := have[want]; !ok {
 			t.Errorf("expected %q in schema", want)
 		}
 	}
-	add := have["ddns add-record"]
-	if len(add.Args) != 1 || add.Args[0].Name != "fqdn" || !add.Args[0].Required {
+	for _, gone := range []string{"ddns add-record", "controller enable", "events", "ui", "daemon"} {
+		if _, ok := have[gone]; ok {
+			t.Errorf("hidden/deprecated %q must not be in schema", gone)
+		}
+	}
+	add := have["create"]
+	if len(add.Args) != 2 || add.Args[0].Name != "kind" || !add.Args[0].Required {
 		t.Errorf("args: %+v", add.Args)
 	}
 	var zone *SchemaFlag
@@ -199,10 +211,10 @@ func TestSchemaCoversEveryCommand(t *testing.T) {
 	if zone == nil || zone.Type != "string" || zone.Description == "" {
 		t.Errorf("zone flag: %+v", zone)
 	}
-	if len(doc.ExitCodes) != 8 || len(doc.GlobalFlags) != 5 {
+	if len(doc.ExitCodes) != 9 || len(doc.GlobalFlags) != 5 {
 		t.Errorf("exit codes %d global flags %d", len(doc.ExitCodes), len(doc.GlobalFlags))
 	}
-	if !have["controller enable"].Mutates || have["status"].Mutates || have["status"].NeedsDaemon != "yes" {
+	if !have["enable"].Mutates || have["status"].Mutates || have["status"].NeedsDaemon != "yes" {
 		t.Errorf("bad annotations")
 	}
 }
@@ -255,75 +267,58 @@ func TestConfigInitShowValidate(t *testing.T) {
 	}
 }
 
-func TestDDNSEditAndControllerEnable(t *testing.T) {
+func TestRecordAndControllerVerbs(t *testing.T) {
 	setupEnv(t)
-	// No --zone and no daemon: zones cannot be discovered (not root), so the
-	// error points at --zone instead of guessing.
-	r := exec(t, "", "ddns", "add-record", "Home.Example.com.", "--json")
-	if r.code != 4 || !strings.Contains(r.errDoc(t).Hint, "--zone") {
+	// No zone and no daemon: zones cannot be discovered (not root), so the
+	// error says so instead of guessing.
+	r := exec(t, "", "create", "rec", "Home.Example.com.", "--json")
+	if r.code != 4 || !strings.Contains(r.errDoc(t).Hint, "spec.zone") {
 		t.Fatalf("missing zone: %+v", r)
 	}
-	r = exec(t, "", "ddns", "add-record", "home.example.com", "--zone", "example.com", "--type", "A", "--create", "--json")
-	var out DDNSSpecOutput
+	r = exec(t, "", "create", "rec", "home.example.com", "--zone", "example.com", "--type", "A", "--create", "--json")
+	var out ResourceApplyOutput
 	r.decode(t, &out)
-	if r.code != 0 || !out.Changed || len(out.Records) != 1 || !out.Records[0].Create || out.Enabled || out.DaemonReloaded {
+	if r.code != 0 || out.Results[0].Action != "created" {
 		t.Fatalf("%+v %+v", r, out)
 	}
-	// idempotent
-	r = exec(t, "", "ddns", "add-record", "home.example.com", "--zone", "example.com", "--type", "A", "--json")
-	out = DDNSSpecOutput{}
+	// patch with the same values is a no-op
+	r = exec(t, "", "patch", "rec/home.example.com", "-p", `{"spec":{"type":"A","create":true}}`, "--json")
+	out = ResourceApplyOutput{}
 	r.decode(t, &out)
-	if r.code != 0 || out.Changed || len(out.Records) != 1 || !out.Records[0].Create {
-		t.Fatalf("idempotent: %+v %+v", r, out)
+	if r.code != 0 || out.Results[0].Action != "unchanged" {
+		t.Fatalf("idempotent: %+v", r)
 	}
-	// bad zone relation rejected by ddns validation, config untouched
-	r = exec(t, "", "ddns", "add-record", "home.other.org", "--zone", "example.com", "--json")
-	if r.code != 2 {
+	// bad zone relation rejected by ddns validation
+	if r = exec(t, "", "create", "rec", "home.other.org", "--zone", "example.com", "--json"); r.code != 2 {
 		t.Fatalf("expected validation failure: %+v", r)
 	}
-	r = exec(t, "", "ddns", "set", "--interval", "10m", "--quorum", "1", "--ipv6=false", "--json")
-	out = DDNSSpecOutput{}
-	r.decode(t, &out)
-	if r.code != 0 || out.Interval != "10m0s" && out.Interval != "10m" || out.Quorum != 1 || len(out.Records) != 1 {
-		t.Fatalf("set: %+v %+v", r, out)
+	if r = exec(t, "", "patch", "ctl/ddns", "-p", `{"spec":{"settings":{"interval":"10m","sources":{"quorum":1}}}}`, "--json"); r.code != 0 {
+		t.Fatalf("settings: %+v", r)
 	}
-	if r = exec(t, "", "ddns", "set", "--json"); r.code != 2 {
-		t.Fatalf("set without flags: %+v", r)
-	}
-	if r = exec(t, "", "ddns", "set", "--interval", "5s", "--json"); r.code != 2 {
+	if r = exec(t, "", "patch", "ctl/ddns", "-p", `{"spec":{"settings":{"interval":"5s"}}}`, "--json"); r.code != 2 {
 		t.Fatalf("short interval: %+v", r)
 	}
-
-	r = exec(t, "", "controller", "enable", "nope", "--json")
-	if r.code != 3 {
+	if r = exec(t, "", "enable", "nope", "--json"); r.code != 3 {
 		t.Fatalf("unknown controller: %+v", r)
 	}
-	r = exec(t, "", "controller", "enable", "ddns", "--dry-run", "--json")
-	var ch ControllerChangeOutput
-	r.decode(t, &ch)
-	if r.code != 0 || !ch.Enabled || !ch.Changed || !ch.DryRun {
-		t.Fatalf("enable: %+v %+v", r, ch)
+	if r = exec(t, "", "enable", "ddns", "--json"); r.code != 0 {
+		t.Fatalf("enable: %+v", r)
 	}
-	r = exec(t, "", "controller", "list", "--json")
-	var list ControllerListOutput
-	r.decode(t, &list)
-	if r.code != 0 || list.DaemonReachable || len(list.Controllers) == 0 || list.Controllers[0].Name != "ddns" || list.Controllers[0].Phase != "Unknown" {
-		t.Fatalf("list: %+v %+v", r, list)
+	r = exec(t, "", "get", "controllers", "--json")
+	var l resources.List
+	r.decode(t, &l)
+	if r.code != 0 || len(l.Items) != 2 || l.Items[0].Metadata.Name != "ddns" || l.Items[0].Status != nil ||
+		l.Items[0].SpecJSON.(map[string]any)["enabled"] != true {
+		t.Fatalf("get controllers: %+v", r)
 	}
-	r = exec(t, "", "ddns", "remove-record", "home.example.com", "--json")
-	out = DDNSSpecOutput{}
-	r.decode(t, &out)
-	if r.code != 0 || len(out.Records) != 0 || !out.Changed {
-		t.Fatalf("remove: %+v %+v", r, out)
+	if r = exec(t, "", "delete", "rec", "home.example.com", "--json"); r.code != 0 {
+		t.Fatalf("delete: %+v", r)
 	}
-	if r = exec(t, "", "ddns", "remove-record", "home.example.com", "--json"); r.code != 3 {
-		t.Fatalf("remove missing: %+v", r)
+	if r = exec(t, "", "delete", "rec", "home.example.com", "--json"); r.code != 3 {
+		t.Fatalf("delete missing: %+v", r)
 	}
-	r = exec(t, "", "controller", "disable", "ddns", "--json")
-	ch = ControllerChangeOutput{}
-	r.decode(t, &ch)
-	if r.code != 0 || ch.Enabled || !ch.Changed {
-		t.Fatalf("disable: %+v %+v", r, ch)
+	if r = exec(t, "", "disable", "ddns", "--json"); r.code != 0 {
+		t.Fatalf("disable: %+v", r)
 	}
 }
 
@@ -511,11 +506,11 @@ func TestConfigEditsKeepComments(t *testing.T) {
 		t.Fatalf("init: %+v", r)
 	}
 	for _, args := range [][]string{
-		{"controller", "enable", "ddns", "--dry-run"},
-		{"ddns", "add-record", "home.example.com", "--zone", "example.com", "--create"},
-		{"ddns", "set", "--interval", "10m", "--quorum", "1"},
-		{"ddns", "add-record", "home.example.com", "--zone", "example.com", "--ttl", "120"},
-		{"controller", "disable", "selfupdate"},
+		{"patch", "ctl/ddns", "-p", `{"spec":{"enabled":true,"dryRun":true}}`},
+		{"create", "rec", "home.example.com", "--zone", "example.com", "--create"},
+		{"patch", "ctl/ddns", "-p", `{"spec":{"settings":{"interval":"10m","sources":{"quorum":1}}}}`},
+		{"patch", "rec/home.example.com", "-p", `{"spec":{"ttl":120}}`},
+		{"disable", "selfupdate"},
 	} {
 		if r := exec(t, "", append(args, "--json")...); r.code != 0 {
 			t.Fatalf("%v: %+v", args, r)

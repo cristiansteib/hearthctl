@@ -42,21 +42,23 @@ func TestMCPCatalog(t *testing.T) {
 	if len(fs) != 3 {
 		t.Fatalf("features: %v", fs)
 	}
-	for _, n := range []string{"status", "version", "controller_list", "controller_describe", "controller_enable",
-		"controller_disable", "controller_reconcile", "events", "config_show", "config_validate", "auth_status", "features"} {
+	wantCore := []string{"status", "version", "api_resources", "get", "describe", "create", "apply", "patch", "delete",
+		"enable", "disable", "reconcile", "check", "config_show", "config_validate", "auth_status", "features"}
+	for _, n := range wantCore {
 		if _, ok := core[n]; !ok {
 			t.Errorf("core lacks %s", n)
 		}
 	}
-	if len(core) != 12 {
-		t.Errorf("core has %d tools", len(core))
+	if len(core) != len(wantCore) {
+		t.Errorf("core has %d tools: %v", len(core), core)
 	}
 	for n := range core {
-		if strings.HasPrefix(n, "ddns") || strings.HasPrefix(n, "selfupdate") {
-			t.Errorf("core exposes feature tool %s", n)
+		if strings.HasPrefix(n, "ddns") || strings.HasPrefix(n, "selfupdate") || strings.HasPrefix(n, "controller_") || n == "events" || n == "edit" || n == "logs" {
+			t.Errorf("core exposes %s", n)
 		}
 	}
-	want := []string{"ddns_status", "ddns_reconcile", "ddns_enable", "ddns_disable", "ddns_add_record", "ddns_remove_record", "ddns_set", "ddns_check"}
+	want := []string{"ddns_status", "ddns_reconcile", "ddns_enable", "ddns_disable", "ddns_check", "ddns_configure",
+		"ddns_get", "ddns_describe", "ddns_create", "ddns_apply", "ddns_patch", "ddns_delete"}
 	if len(ddns) != len(want) {
 		t.Errorf("ddns tools: %v", ddns)
 	}
@@ -65,7 +67,7 @@ func TestMCPCatalog(t *testing.T) {
 			t.Errorf("ddns lacks %s", n)
 		}
 	}
-	if len(su) != 5 || su["selfupdate_check"].Name == "" {
+	if len(su) != 6 || !strings.Contains(su["selfupdate_check"].Description, "self-update --check") {
 		t.Errorf("selfupdate tools: %v", su)
 	}
 	if p := su["selfupdate_check"].InputSchema["properties"].(map[string]any); len(p) != 0 {
@@ -82,10 +84,7 @@ func TestMCPCatalog(t *testing.T) {
 			if p == "self-update" && (len(d.spec.fixed) != 1 || d.spec.fixed[0] != "--check" || len(d.params) != 0) {
 				t.Errorf("self-update exposed without --check: %+v", d.spec)
 			}
-			if p == "mcp list" && d.tool.Name != "features" {
-				t.Errorf("mcp exposed: %s", d.tool.Name)
-			}
-			for _, bad := range []string{"daemon", "install", "uninstall", "schema", "auth_cloudflare", "auth_remove", "ui", "config_init"} {
+			for _, bad := range []string{"daemon", "install", "uninstall", "schema", "auth_cloudflare", "auth_remove", "tui", "ui", "config_init", "edit", "logs", "skill_install"} {
 				if strings.HasSuffix(d.tool.Name, bad) {
 					t.Errorf("%s: forbidden tool %s", f.Name, d.tool.Name)
 				}
@@ -94,19 +93,27 @@ func TestMCPCatalog(t *testing.T) {
 	}
 
 	// Schemas and annotations.
-	add := ddns["ddns_add_record"]
-	props := add.InputSchema["properties"].(map[string]any)
-	req := add.InputSchema["required"].([]string)
-	if props["fqdn"] == nil || props["zone"] == nil || props["ttl"].(map[string]any)["type"] != "integer" ||
-		props["create"].(map[string]any)["type"] != "boolean" || req[0] != "fqdn" {
-		t.Errorf("add-record schema: %v %v", props, req)
+	ap := core["apply"].InputSchema
+	if p := ap["properties"].(map[string]any); p["manifest"] == nil || p["dry_run"] == nil || p["filename"] != nil || len(p) != 2 {
+		t.Errorf("apply schema: %v", p)
 	}
-	if add.Annotations.ReadOnlyHint || add.Annotations.DestructiveHint || !add.Annotations.IdempotentHint {
-		t.Errorf("add-record annotations: %+v", add.Annotations)
+	if p := core["get"].InputSchema["properties"].(map[string]any); p["kind"] == nil || p["output"] != nil {
+		t.Errorf("get schema: %v", p)
 	}
-	en := ddns["ddns_enable"].InputSchema["properties"].(map[string]any)
-	if en["name"] != nil || en["dry_run"] == nil {
-		t.Errorf("ddns_enable must bind the controller name: %v", en)
+	if p := core["patch"].InputSchema["properties"].(map[string]any); p["patch"] == nil || p["type"] != nil || p["kind"] == nil {
+		t.Errorf("patch schema: %v", p)
+	}
+	cr := ddns["ddns_create"]
+	props := cr.InputSchema["properties"].(map[string]any)
+	req := cr.InputSchema["required"]
+	if props["name"] == nil || props["kind"] != nil || props["zone"] == nil || props["ttl"].(map[string]any)["type"] != "integer" || req != nil {
+		t.Errorf("ddns_create schema: %v %v", props, req)
+	}
+	if p := ddns["ddns_configure"].InputSchema["properties"].(map[string]any); p["patch"] == nil || p["name"] != nil || p["kind"] != nil {
+		t.Errorf("ddns_configure must bind controller ddns: %v", p)
+	}
+	if p := ddns["ddns_enable"].InputSchema["properties"].(map[string]any); len(p) != 0 {
+		t.Errorf("ddns_enable must bind the controller name: %v", p)
 	}
 	rc := ddns["ddns_reconcile"].InputSchema["properties"].(map[string]any)["wait"].(map[string]any)
 	if rc["type"] != "string" || rc["pattern"] == nil || rc["default"] != "30s" {
@@ -114,13 +121,17 @@ func TestMCPCatalog(t *testing.T) {
 	}
 	type ann struct{ ro, destr, open bool }
 	for name, w := range map[string]ann{
-		"ddns_check": {true, false, true}, "ddns_remove_record": {false, true, false}, "ddns_disable": {false, true, false},
-		"ddns_reconcile": {false, false, true}, "ddns_status": {true, false, false}, "ddns_set": {false, false, false},
+		"ddns_check": {true, false, true}, "ddns_delete": {false, true, false}, "ddns_disable": {false, true, false},
+		"ddns_reconcile": {false, false, true}, "ddns_status": {true, false, false}, "ddns_patch": {false, false, false},
+		"ddns_get": {true, false, false},
 	} {
 		a := ddns[name].Annotations
 		if a.ReadOnlyHint != w.ro || a.DestructiveHint != w.destr || a.OpenWorldHint != w.open {
 			t.Errorf("%s annotations: %+v", name, a)
 		}
+	}
+	if !ddns["ddns_patch"].Annotations.IdempotentHint || ddns["ddns_create"].Annotations.IdempotentHint {
+		t.Errorf("idempotency hints")
 	}
 	if a := su["selfupdate_check"].Annotations; !a.ReadOnlyHint || !a.OpenWorldHint {
 		t.Errorf("selfupdate_check: %+v", a)
@@ -141,7 +152,7 @@ func TestMCPNewControllerGetsFeature(t *testing.T) {
 	g.AddCommand(run, ls)
 	fs := testFeatures(t, regs, g)
 	b := toolMap(fs["backups"])
-	for _, n := range []string{"backups_status", "backups_reconcile", "backups_enable", "backups_disable", "backups_run", "backups_list"} {
+	for _, n := range []string{"backups_status", "backups_reconcile", "backups_enable", "backups_disable", "backups_check", "backups_configure", "backups_run", "backups_list"} {
 		if _, ok := b[n]; !ok {
 			t.Errorf("backups lacks %s: %v", n, b)
 		}
@@ -218,26 +229,45 @@ func TestMCPStdioRoundTrip(t *testing.T) {
 	}
 	_, _ = c.in.Write([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"))
 	tools := c.call(2, "tools/list", nil)["tools"].([]any)
-	if len(tools) != 8 {
+	if len(tools) != 12 {
 		t.Fatalf("tools: %d", len(tools))
 	}
-	res := c.call(3, "tools/call", map[string]any{"name": "ddns_add_record", "arguments": map[string]any{"fqdn": "home.example.com", "zone": "example.com", "create": true}})
+	res := c.call(3, "tools/call", map[string]any{"name": "ddns_create", "arguments": map[string]any{"name": "home.example.com", "zone": "example.com", "create": true}})
 	sc := res["structuredContent"].(map[string]any)
-	if res["isError"] != false || sc["changed"] != true || len(sc["records"].([]any)) != 1 {
-		t.Fatalf("add_record: %v", res)
+	if res["isError"] != false || sc["results"].([]any)[0].(map[string]any)["action"] != "created" {
+		t.Fatalf("create: %v", res)
 	}
 	// Errors keep the CLI's error document and set isError.
-	res = c.call(4, "tools/call", map[string]any{"name": "ddns_add_record", "arguments": map[string]any{"fqdn": "home.example.com", "zone": "example.com", "type": "MX"}})
+	res = c.call(4, "tools/call", map[string]any{"name": "ddns_create", "arguments": map[string]any{"name": "home.example.com", "zone": "example.com"}})
+	if res["isError"] != true || res["structuredContent"].(map[string]any)["error"].(map[string]any)["code"] != "conflict" {
+		t.Fatalf("create twice: %v", res)
+	}
+	res = c.call(5, "tools/call", map[string]any{"name": "ddns_patch", "arguments": map[string]any{"name": "home.example.com", "patch": `{"spec":{"type":"MX"}}`}})
 	if res["isError"] != true || res["structuredContent"].(map[string]any)["error"].(map[string]any)["code"] != "invalid_argument" {
 		t.Fatalf("bad type: %v", res)
 	}
-	res = c.call(5, "tools/call", map[string]any{"name": "ddns_add_record", "arguments": map[string]any{"zone": "example.com"}})
-	if res["isError"] != true || !strings.Contains(res["content"].([]any)[0].(map[string]any)["text"].(string), "fqdn") {
-		t.Fatalf("missing fqdn: %v", res)
-	}
-	res = c.call(6, "tools/call", map[string]any{"name": "ddns_status", "arguments": map[string]any{}})
+	res = c.call(6, "tools/call", map[string]any{"name": "ddns_reconcile", "arguments": map[string]any{}})
 	if res["isError"] != true || res["structuredContent"].(map[string]any)["error"].(map[string]any)["code"] != "unavailable" {
 		t.Fatalf("daemon down: %v", res)
+	}
+	// Pre-scoped apply: the manifest travels on stdin, other kinds are refused.
+	res = c.call(7, "tools/call", map[string]any{"name": "ddns_apply", "arguments": map[string]any{
+		"manifest": "apiVersion: hearthctl/v1\nkind: DNSRecord\nmetadata: {name: home.example.com}\nspec: {zone: example.com, create: true, ttl: 300}\n"}})
+	if res["isError"] != false || res["structuredContent"].(map[string]any)["results"].([]any)[0].(map[string]any)["action"] != "configured" {
+		t.Fatalf("ddns_apply: %v", res)
+	}
+	res = c.call(8, "tools/call", map[string]any{"name": "ddns_apply", "arguments": map[string]any{
+		"manifest": "apiVersion: hearthctl/v1\nkind: Controller\nmetadata: {name: selfupdate}\nspec: {enabled: false}\n"}})
+	if res["isError"] != true {
+		t.Fatalf("ddns_apply accepted a Controller: %v", res)
+	}
+	res = c.call(9, "tools/call", map[string]any{"name": "ddns_get", "arguments": map[string]any{"name": "home.example.com"}})
+	if res["isError"] != false || res["structuredContent"].(map[string]any)["spec"].(map[string]any)["ttl"] != float64(300) {
+		t.Fatalf("ddns_get: %v", res)
+	}
+	res = c.call(10, "tools/call", map[string]any{"name": "ddns_status", "arguments": map[string]any{}})
+	if res["isError"] != false || res["structuredContent"].(map[string]any)["object"].(map[string]any)["metadata"].(map[string]any)["name"] != "ddns" {
+		t.Fatalf("ddns_status: %v", res)
 	}
 	if code, stderr := stop(); code != 0 {
 		t.Fatalf("serve exit %d: %s", code, stderr)
@@ -271,7 +301,7 @@ func TestMCPCommands(t *testing.T) {
 	r := exec(t, "", "mcp", "list", "--json")
 	var l MCPListOutput
 	r.decode(t, &l)
-	if r.code != 0 || len(l.Features) != 3 || l.Features[0].Name != "core" || l.Features[1].Tools != 8 {
+	if r.code != 0 || len(l.Features) != 3 || l.Features[0].Name != "core" || l.Features[1].Tools != 12 {
 		t.Fatalf("list: %+v", l)
 	}
 	r = exec(t, "", "mcp", "config", "--feature", "ddns", "--ssh", "pi@host", "--json")
@@ -301,7 +331,7 @@ func TestMCPCommands(t *testing.T) {
 	for _, c := range doc.Commands {
 		have[c.Path] = true
 	}
-	for _, p := range []string{"mcp", "mcp serve", "mcp list", "mcp config", "self-update", "auth cloudflare", "daemon", "ddns add-record"} {
+	for _, p := range []string{"mcp", "mcp serve", "mcp list", "mcp config", "self-update", "auth cloudflare", "create", "patch"} {
 		if !have[p] {
 			t.Errorf("schema lacks %q", p)
 		}

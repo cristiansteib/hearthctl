@@ -32,11 +32,11 @@ Features are opt-in. A disabled controller costs nothing.
 
 ```sh
 systemctl status hearthctl
-journalctl -u hearthctl -f
+hearthctl logs -f                  # journalctl -u hearthctl
 sudo systemctl restart hearthctl
 hearthctl status
-hearthctl controller describe ddns
-hearthctl events --controller ddns
+hearthctl describe ctl/ddns
+hearthctl get events
 ```
 
 - **Watchdog.** The daemon pings systemd only while its main loop and every controller
@@ -70,7 +70,7 @@ How they are verified and rolled back: [Security](security.md#update-safety).
 hearthctl self-update --check              # current vs latest; no root needed
 sudo hearthctl self-update                 # install the latest release now
 sudo hearthctl self-update --version v1.4.0 [--allow-downgrade]
-hearthctl controller describe selfupdate   # last check, last result, skipped versions
+hearthctl describe ctl/selfupdate          # last check, last result, skipped versions
 sudo hearthctl self-update --recover       # after a crash mid-update (also runs at boot)
 ```
 
@@ -98,11 +98,12 @@ in `/usr/local/bin` still self-updates.
 |---|---|
 | Exit 4 / `unavailable` | the daemon is down: `sudo systemctl start hearthctl`, then `journalctl -u hearthctl` |
 | Exit 5 / `permission_denied` | not in the group: `sudo usermod -aG hearthctl "$USER"`, then log in again. For `install`, `uninstall` and `self-update`, use `sudo` |
-| `NonPublicIP` from `ddns check` | your ISP uses CGNAT; see [Security](security.md#cgnat) |
-| No zone matches in `ddns add-record` | the error lists the zones the token can see; pass `--zone` or fix the token |
+| `NonPublicIP` from `check ddns` | your ISP uses CGNAT; see [Security](security.md#cgnat) |
+| No zone matches in `create rec` | the error lists the zones the token can see; pass `--zone` or fix the token |
 | Config change ignored | `hearthctl config validate`; an invalid file keeps the last good config and reports the error in `status` |
 | An update was skipped | the version is in `/var/lib/hearthctl-update/bad-versions`; delete the line (as root) or run `sudo hearthctl self-update --force` to retry |
 | `UpdateNotApplied` in `status` | the update helper did not pick up the request: `systemctl status hearthctl-update.path`, `journalctl -u hearthctl-update` |
 | `another update is running` | wait for `hearthctl-update.service` to finish, then retry |
 | `permission_denied` from `install` / `uninstall` / `self-update` mentioning a symlink or unexpected file | someone planted a link in `/etc/hearthctl` or `/var/lib/hearthctl`; inspect it, remove it, re-run |
-| DNS edited by hand in the dashboard | `hearthctl controller reconcile ddns` re-reads Cloudflare |
+| DNS edited by hand in the dashboard | `hearthctl reconcile ctl/ddns` re-reads Cloudflare |
+| Exit 8 / `conflict` | the object changed since you read it: `hearthctl get <kind>/<name> -o yaml` again and re-apply |

@@ -60,7 +60,13 @@ id -nG alice | grep -w hearthctl >/dev/null && ok "alice added to group hearthct
 [ "$(stat -c '%U:%G %a' /etc/hearthctl)" = "root:hearthctl 2770" ] && ok "/etc/hearthctl root:hearthctl 2770" || fail "/etc/hearthctl perms: $(stat -c '%U:%G %a' /etc/hearthctl)"
 [ "$(stat -c '%U:%G %a' /var/lib/hearthctl/credentials)" = "hearthctl:hearthctl 700" ] && ok "credentials dir private to daemon (/var/lib/hearthctl/credentials)" || fail "credentials perms: $(stat -c '%U:%G %a' /var/lib/hearthctl/credentials 2>&1)"
 [ "$(stat -c '%a' $SOCK)" = 660 ] && ok "socket 0660" || fail "socket perms"
-hearthctl install --admin alice --json >/dev/null && ok "install is idempotent" || fail "re-install failed"
+i_out=$(hearthctl install --admin alice --json) && ok "install is idempotent" || fail "re-install failed"
+echo "$i_out" | json '[a["detail"] for a in d["actions"] if a["step"]=="agent-skill" and a["target"]=="alice"][0]' | grep '^skipped: no ~/.claude' >/dev/null && ok "agent-skill step skipped for alice (no ~/.claude)" || fail "agent-skill step: $i_out"
+as_alice "mkdir -p ~/.claude"
+i_out=$(hearthctl install --admin alice --json) || fail "install with ~/.claude"
+echo "$i_out" | json '[a["changed"] for a in d["actions"] if a["step"]=="agent-skill" and a["target"]=="alice"][0]' | grep -x True >/dev/null && ok "agent-skill step installed the skill for alice" || fail "agent-skill: $i_out"
+[ "$(stat -c '%U %a' /home/alice/.claude/skills/hearthctl/SKILL.md)" = "alice 644" ] && ok "  SKILL.md owned by alice, 0644" || fail "SKILL.md: $(stat -c '%U %a' /home/alice/.claude/skills/hearthctl/SKILL.md 2>&1)"
+grep -q 'skill for hearthctl v1.0.0' /home/alice/.claude/skills/hearthctl/SKILL.md && ok "  version placeholder replaced" || fail "skill version line"
 # Regression (review finding): a group member plants a symlink where root's install
 # will "fix" ownership/modes. Install must refuse, and the target must stay untouched.
 shadow_before=$(stat -c '%U:%G %a' /etc/shadow)
@@ -107,23 +113,36 @@ ok "alice edited config without sudo"
 
 log "ddns reconcile"
 wait_for 30 "home.example.com -> 1.2.3.4 (9.9.9.9 before)" bash -c "[ \"\$(curl -s $FW/_ctl/cf/records | python3 -c 'import json,sys;print([r[\"content\"] for r in json.load(sys.stdin) if r[\"name\"]==\"home.example.com\"][0])')\" = 1.2.3.4 ]"
-as_alice "hearthctl status --check" >/dev/null && ok "status --check: all Ready" || fail "not Ready: $(hearthctl controller describe ddns)"
-as_alice "hearthctl ddns check --json" | json 'd["via"]' | grep -x daemon >/dev/null && ok "ddns check runs in daemon for non-root" || fail "ddns check via daemon"
+as_alice "hearthctl status --check" >/dev/null && ok "status --check: all Ready" || fail "not Ready: $(hearthctl describe ctl ddns)"
+as_alice "hearthctl check ddns --json" | json 'd["via"]' | grep -x daemon >/dev/null && ok "check ddns runs in daemon for non-root" || fail "check ddns via daemon"
 
 curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
-as_alice "hearthctl controller reconcile ddns --wait 30s" >/dev/null || true
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
 [ "$(cf_record)" = 5.6.7.8 ] && ok "IP change 1.2.3.4 -> 5.6.7.8 propagated" || fail "record is $(cf_record)"
 
 curl -fs -X POST -d 10.0.0.1 "$FW/_ctl/ip/b" >/dev/null
-as_alice "hearthctl controller reconcile ddns --wait 30s" >/dev/null || true
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
 [ "$(cf_record)" = 5.6.7.8 ] && ok "one dissenting source ignored (quorum 2 of 3)" || fail "quorum"
 curl -fs -X POST -d 10.0.0.1 "$FW/_ctl/ip" >/dev/null
-as_alice "hearthctl controller reconcile ddns --wait 30s" >/dev/null || true
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
 [ "$(cf_record)" = 5.6.7.8 ] && ok "private IP never written (NonPublicIP)" || fail "wrote a private IP"
-hearthctl controller describe ddns --json | grep NonPublicIP >/dev/null && ok "NonPublicIP reported in status" || fail "NonPublicIP missing from status"
+hearthctl describe ctl ddns --json | grep NonPublicIP >/dev/null && ok "NonPublicIP reported in status" || fail "NonPublicIP missing from status"
 curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
 writes=$(curl -s "$FW/_ctl/cf/writes" | json 'len(d)')
 [ "$writes" = 2 ] && ok "exactly 2 Cloudflare writes so far (no churn)" || fail "unexpected CF writes: $writes"
+
+log "resources (get / apply / delete)"
+as_alice "hearthctl reconcile rec/home.example.com --wait 30s" >/dev/null && ok "reconcile rec/home.example.com (owner ddns) back in sync" || fail "reconcile rec"
+as_alice "hearthctl get dnsrecords -o json" | json '[i["status"]["inSync"] for i in d["items"] if i["metadata"]["name"]=="home.example.com"][0]' | grep -x True >/dev/null && ok "get dnsrecords -o json: home.example.com InSync" || fail "get dnsrecords: $(as_alice 'hearthctl get dnsrecords -o json' 2>&1)"
+ap=$(as_alice "hearthctl get dnsrecord home.example.com -o yaml | sed 's/ttl: 0/ttl: 300/' | hearthctl apply -f -" 2>&1)
+echo "$ap" | grep -x "dnsrecord/home.example.com configured" >/dev/null && ok "get -o yaml | sed ttl | apply -f - -> configured" || fail "apply: $ap"
+grep -q 'ttl: 300' /etc/hearthctl/config.yaml && ok "  ttl 300 in config.yaml" || fail "ttl not written"
+wait_for 30 "ddns Ready after apply" bash -c "su - alice -c 'hearthctl status --check' >/dev/null"
+as_alice "hearthctl delete dnsrecord home.example.com --dry-run" | grep "stays in Cloudflare" >/dev/null && ok "delete --dry-run prints the note" || fail "delete dry-run note"
+as_alice "hearthctl get dnsrecord home.example.com -o json" >/dev/null && ok "  dry-run delete kept the record" || fail "dry-run deleted"
+as_alice "hearthctl create rec vpn.example.com --dry-run --json" | json 'd["results"][0]["action"]+" "+str(d["dryRun"])' | grep -x "created True" >/dev/null && ok "create rec (zone discovered through the daemon) --dry-run" || fail "create rec: $(as_alice 'hearthctl create rec vpn.example.com --dry-run --json' 2>&1)"
+as_alice "hearthctl get events -o json" | json 'len(d["items"])>0 and all(i["kind"]=="Event" for i in d["items"])' | grep -x True >/dev/null && ok "get events lists daemon events" || fail "get events"
+as_alice "hearthctl get ctl/ddns -o json" | json 'd["status"]["phase"]' | grep -x Ready >/dev/null && ok "get ctl/ddns: Ready" || fail "get ctl/ddns"
 
 log "self-healing"
 pid=$(daemon_pid)
@@ -138,12 +157,12 @@ as_alice "hearthctl status --wait-ready 30s" >/dev/null && ok "Ready again after
 log "self-update"
 curl -fs -X POST "$FW/_ctl/gh/publish?tag=v1.0.1" >/dev/null
 as_alice "hearthctl self-update --check --json" | json 'd["updateAvailable"]' | grep -x True >/dev/null && ok "self-update --check sees v1.0.1 (no root)" || fail "check"
-as_alice "hearthctl controller reconcile selfupdate --wait 30s" >/dev/null || true
+as_alice "hearthctl reconcile ctl/selfupdate --wait 30s" >/dev/null || true
 wait_for 120 "auto-updated to v1.0.1 via request -> path unit -> root updater" bash -c "[ \"\$(curl -s --unix-socket $SOCK http://x/v1/health | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"version\"])')\" = v1.0.1 ]"
 [ "$(hearthctl version --json | json 'd["version"]')" = v1.0.1 ] && ok "/usr/local/bin/hearthctl is v1.0.1" || fail "binary not replaced"
 wait_for 90 "updater finished its stability window (result: success)" bash -c "! systemctl is-active -q hearthctl-update.service && python3 -c 'import json;assert json.load(open(\"/var/lib/hearthctl-update/result.json\"))[\"success\"]'"
 test -f /var/lib/hearthctl-update/private/hearthctl.prev && ok "previous binary kept for rollback" || fail "no .prev"
-as_alice "hearthctl controller reconcile selfupdate --wait 30s" >/dev/null || true
+as_alice "hearthctl reconcile ctl/selfupdate --wait 30s" >/dev/null || true
 nm=$(curl -s "$FW/_ctl/gh/stats" | json 'd["notModified"]')
 [ "$nm" -ge 1 ] && ok "update checks are conditional (304 Not Modified: $nm)" || fail "no 304s"
 
@@ -175,9 +194,9 @@ import json,sys
 r={m["id"]:m for m in map(json.loads,sys.stdin) if "id" in m}
 names=[t["name"] for t in r[2]["result"]["tools"]]
 assert r[1]["result"]["serverInfo"]["name"]=="hearthctl-ddns", r[1]
-assert "ddns_add_record" in names and "controller_list" not in names and not any("auth_cloudflare" in n for n in names), names
+assert "ddns_create" in names and "ddns_patch" in names and "get" not in names and not any("auth_cloudflare" in n for n in names), names
 st=r[3]["result"]; assert not st["isError"], st
-assert st["structuredContent"]["controller"]["phase"]=="Ready", st["structuredContent"]
+assert st["structuredContent"]["object"]["status"]["phase"]=="Ready", st["structuredContent"]
 print(len(names))' >/tmp/mcp_tools && ok "ddns MCP server: $(cat /tmp/mcp_tools) tools, no secrets/core tools, ddns_status Ready" || fail "MCP session: $mcp_out"
 
 log "uninstall"

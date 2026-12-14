@@ -134,37 +134,52 @@ func TestAuthThroughDaemon(t *testing.T) {
 	}
 }
 
-func TestDDNSCheckThroughDaemon(t *testing.T) {
+func TestCheckThroughDaemon(t *testing.T) {
 	_, secretsDir := setupEnv(t)
 	d := startFakeDaemon(t, secretsDir)
 
-	r := exec(t, "", "ddns", "check", "--json")
-	var out DDNSCheckOutput
+	r := exec(t, "", "check", "ddns", "--json")
+	var out CheckOutput
 	r.decode(t, &out)
 	if r.code != 0 || !out.OK || !out.DryRun || out.Via != "daemon" || !d.checkedOK {
 		t.Fatalf("%+v %+v", r, out)
 	}
 
 	d.checkErr = "NoCredentials: no cloudflare token"
-	r = exec(t, "", "ddns", "check", "--json")
-	out = DDNSCheckOutput{}
+	r = exec(t, "", "check", "ddns", "--json")
+	out = CheckOutput{}
 	r.decode(t, &out)
 	if r.code != ExitNotReady || out.OK || out.Via != "daemon" || out.Error != d.checkErr {
 		t.Fatalf("%+v %+v", r, out)
 	}
 }
 
-func TestDDNSCheckInProcessWithoutDaemon(t *testing.T) {
+func TestCheckInProcessWithoutDaemon(t *testing.T) {
 	setupEnv(t)
-	r := exec(t, "", "ddns", "check", "--json")
-	var out DDNSCheckOutput
+	r := exec(t, "", "check", "ddns", "--json")
+	var out CheckOutput
 	r.decode(t, &out)
 	if out.Via != "in-process" || !out.DryRun || out.OK {
 		t.Fatalf("%+v %+v", r, out)
 	}
 }
 
-func TestAddRecordZoneDiscoveryThroughDaemon(t *testing.T) {
+// recordZone returns the zone of a managed record (via get).
+func recordZone(t *testing.T, name string) string {
+	t.Helper()
+	r := exec(t, "", "get", "rec/"+name, "--json")
+	if r.code != 0 {
+		t.Fatalf("get %s: %+v", name, r)
+	}
+	var o struct {
+		Spec map[string]any `json:"spec"`
+	}
+	r.decode(t, &o)
+	z, _ := o.Spec["zone"].(string)
+	return z
+}
+
+func TestCreateRecordZoneDiscoveryThroughDaemon(t *testing.T) {
 	_, secretsDir := setupEnv(t)
 	old := geteuid
 	geteuid = func() int { return 1000 }
@@ -172,53 +187,43 @@ func TestAddRecordZoneDiscoveryThroughDaemon(t *testing.T) {
 	d := startFakeDaemon(t, secretsDir)
 	d.zones = []cloudflare.Zone{{Name: "example.com"}, {Name: "lab.example.com"}, {Name: "example.co.uk"}, {Name: "other.org"}}
 
-	zoneOf := func(args ...string) (DDNSSpecOutput, result) {
-		t.Helper()
-		r := exec(t, "", append([]string{"ddns", "add-record"}, append(args, "--json")...)...)
-		var out DDNSSpecOutput
-		if r.code == 0 {
-			r.decode(t, &out)
+	for name, zone := range map[string]string{"home.lab.example.com": "lab.example.com", "nas.example.co.uk": "example.co.uk", "www.example.com": "example.com"} {
+		if r := exec(t, "", "create", "rec", name, "--json"); r.code != 0 {
+			t.Fatalf("create %s: %+v", name, r)
 		}
-		return out, r
-	}
-	if out, r := zoneOf("home.lab.example.com"); r.code != 0 || out.Records[0].Zone != "lab.example.com" {
-		t.Fatalf("sub-zone: %+v %+v", r, out)
-	}
-	if out, r := zoneOf("nas.example.co.uk"); r.code != 0 || out.Records[1].Zone != "example.co.uk" {
-		t.Fatalf("co.uk: %+v %+v", r, out)
-	}
-	if out, r := zoneOf("www.example.com"); r.code != 0 || out.Records[2].Zone != "example.com" {
-		t.Fatalf("plain: %+v %+v", r, out)
+		if z := recordZone(t, name); z != zone {
+			t.Fatalf("%s: zone %q, want %q", name, z, zone)
+		}
 	}
 
-	r := exec(t, "", "ddns", "add-record", "x.nomatch.net", "--json")
+	r := exec(t, "", "create", "rec", "x.nomatch.net", "--json")
 	e := r.errDoc(t)
-	if r.code != 2 || e.Code != api.CodeInvalidArgument || !strings.Contains(e.Message, "example.co.uk, example.com, lab.example.com, other.org") || !strings.Contains(e.Hint, "--zone") {
+	if r.code != 2 || e.Code != api.CodeInvalidArgument || !strings.Contains(e.Message, "example.co.uk, example.com, lab.example.com, other.org") || !strings.Contains(e.Message, "spec.zone") {
 		t.Fatalf("no match: %+v %+v", r, e)
 	}
 
 	// An already-managed record keeps its zone without any lookup.
 	d.zonesErr = secrets.ErrNotFound
-	if out, r := zoneOf("home.lab.example.com", "--ttl", "60"); r.code != 0 || out.Records[0].Zone != "lab.example.com" || out.Records[0].TTL != 60 {
-		t.Fatalf("existing record: %+v %+v", r, out)
+	if r := exec(t, "", "patch", "rec/home.lab.example.com", "-p", `{"spec":{"ttl":60}}`, "--json"); r.code != 0 || recordZone(t, "home.lab.example.com") != "lab.example.com" {
+		t.Fatalf("existing record: %+v", r)
 	}
 	// An explicit --zone never looks anything up.
-	if _, r := zoneOf("new.example.com", "--zone", "example.com"); r.code != 0 {
+	if r := exec(t, "", "create", "rec", "new.example.com", "--zone", "example.com", "--json"); r.code != 0 {
 		t.Fatalf("explicit zone: %+v", r)
 	}
 
-	r = exec(t, "", "ddns", "add-record", "brand.new.example.com", "--json")
+	r = exec(t, "", "create", "rec", "brand.new.example.com", "--json")
 	if e := r.errDoc(t); r.code != 3 || !strings.Contains(e.Hint, "hearthctl auth cloudflare") {
 		t.Fatalf("no token: %+v %+v", r, e)
 	}
 	d.zonesErr = &cloudflare.APIError{StatusCode: 403, Code: 10000, Message: "Authentication error"}
-	r = exec(t, "", "ddns", "add-record", "brand.new.example.com", "--json")
+	r = exec(t, "", "create", "rec", "brand.new.example.com", "--json")
 	if e := r.errDoc(t); r.code != 5 || !strings.Contains(e.Hint, "hearthctl auth cloudflare") {
 		t.Fatalf("rejected token: %+v %+v", r, e)
 	}
 }
 
-func TestAddRecordZoneDiscoveryWithoutDaemon(t *testing.T) {
+func TestCreateRecordZoneDiscoveryWithoutDaemon(t *testing.T) {
 	_, secretsDir := setupEnv(t)
 	srv := fakeCloudflare(t, "active", "example.com", "lab.example.com")
 	cloudflareBaseURL = srv.URL
@@ -227,31 +232,27 @@ func TestAddRecordZoneDiscoveryWithoutDaemon(t *testing.T) {
 	// Non-root: cannot read the token and there is no daemon.
 	old := geteuid
 	geteuid = func() int { return 1000 }
-	r := exec(t, "", "ddns", "add-record", "home.lab.example.com", "--json")
+	r := exec(t, "", "create", "rec", "home.lab.example.com", "--json")
 	if e := r.errDoc(t); r.code != 4 || !strings.Contains(e.Hint, "--zone") {
 		t.Fatalf("non-root: %+v %+v", r, e)
 	}
 	geteuid = old
 
 	asRoot(t)
-	r = exec(t, "", "ddns", "add-record", "home.lab.example.com", "--json")
+	r = exec(t, "", "create", "rec", "home.lab.example.com", "--json")
 	if e := r.errDoc(t); r.code != 3 || !strings.Contains(e.Hint, "hearthctl auth cloudflare") {
 		t.Fatalf("no token: %+v %+v", r, e)
 	}
 	if err := secrets.NewFileStore(secretsDir).Put(secrets.CloudflareToken, []byte("good-token\n")); err != nil {
 		t.Fatal(err)
 	}
-	r = exec(t, "", "ddns", "add-record", "Home.Lab.Example.com.", "--json")
-	var out DDNSSpecOutput
-	r.decode(t, &out)
-	if r.code != 0 || len(out.Records) != 1 || out.Records[0].Zone != "lab.example.com" {
-		t.Fatalf("root fallback: %+v %+v", r, out)
+	if r = exec(t, "", "create", "rec", "Home.Lab.Example.com.", "--json"); r.code != 0 || recordZone(t, "home.lab.example.com") != "lab.example.com" {
+		t.Fatalf("root fallback: %+v", r)
 	}
 	if err := secrets.NewFileStore(secretsDir).Put(secrets.CloudflareToken, []byte("wrong")); err != nil {
 		t.Fatal(err)
 	}
-	r = exec(t, "", "ddns", "add-record", "other.example.com", "--json")
-	if r.code != 5 {
+	if r = exec(t, "", "create", "rec", "other.example.com", "--json"); r.code != 5 {
 		t.Fatalf("rejected token: %+v", r)
 	}
 }

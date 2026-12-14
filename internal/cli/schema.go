@@ -41,7 +41,7 @@ type SchemaArg struct {
 }
 
 type SchemaCommand struct {
-	Path        string       `json:"path"` // e.g. "controller enable"
+	Path        string       `json:"path"` // e.g. "config show"
 	Use         string       `json:"use"`
 	Description string       `json:"description"`
 	Group       bool         `json:"group,omitempty"` // only holds subcommands
@@ -81,7 +81,8 @@ func buildSchema(root *cobra.Command, version string) SchemaDoc {
 			{Code: ExitUnavailable, ErrorCode: "unavailable", Description: "daemon not running or dependency unreachable"},
 			{Code: ExitPermission, ErrorCode: "permission_denied", Description: "permission denied (try sudo)"},
 			{Code: ExitTimeout, ErrorCode: "timeout", Description: "operation timed out"},
-			{Code: ExitNotReady, ErrorCode: CodeNotReady, Description: "controller(s) not Ready (status --check / --wait-ready, ddns check)"},
+			{Code: ExitNotReady, ErrorCode: CodeNotReady, Description: "controller(s) not Ready (status --check / --wait-ready, check)"},
+			{Code: ExitConflict, ErrorCode: CodeConflict, Description: "resource changed since it was read (stale metadata.resourceVersion in apply/patch/edit/delete), or create of an existing object"},
 		},
 		Conventions: []string{
 			"With --json stdout holds exactly one JSON document: the command's output type, or {\"error\":{\"code\",\"message\",\"hint\"}}.",

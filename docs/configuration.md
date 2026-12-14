@@ -8,8 +8,9 @@ invalid, the daemon keeps the last good config and reports the error in `status`
 Use `hearthctl config validate` before saving edits by hand.
 
 The CLI and the TUI edit the file in place, so the comments and key order that
-`config init` wrote survive `controller enable`, `ddns add-record` and the other edit
-commands. (Blank lines between sections are not kept.)
+`config init` wrote survive `enable`, `create`, `patch`, `apply` and the other edit
+commands. Every edit is validated with the controller's own spec check before the file
+is replaced. (Blank lines between sections are not kept.)
 
 Tokens and other secrets are not stored in this file. They live in
 `/var/lib/hearthctl/credentials/` (mode 0700, owned by the `hearthctl` user) and are
@@ -51,19 +52,21 @@ controllers:
 - `proxied`, `ttl`: applied only when a record is created. Existing records keep
   their values.
 
-Records are created only if they already exist, unless you pass `--create` to
-`ddns add-record`. Use `--type AAAA` for IPv6. Without `--zone`, hearthctl asks
+Each record is a `DNSRecord` resource: `hearthctl get rec`, `hearthctl create rec <fqdn>`,
+`hearthctl patch rec/<fqdn> -p '{"spec":{"ttl":300}}'`. hearthctl only updates records that
+already exist in Cloudflare, unless you pass `--create` to `create rec` (or set
+`spec.create: true`). Use `--type AAAA` for IPv6. Without `--zone`, hearthctl asks
 Cloudflare (through the daemon, using the stored token) for your zones and picks the
 longest zone name that contains the record, so `example.co.uk` and delegated sub-zones
 work. If no zone matches, it fails with `invalid_argument` and lists the zones it can
 see. Pass `--zone example.com` to skip the lookup (for example before a token is
 stored).
 
-`hearthctl ddns check` is a dry-run of the reconcile. It makes no changes. It runs
+`hearthctl check ddns` is a dry-run of the reconcile. It makes no changes. It runs
 inside the daemon when the daemon is reachable, so it uses the stored token without you
 needing to read it.
 
-If `ddns check` reports `NonPublicIP`, see the CGNAT note in
+If `check ddns` reports `NonPublicIP`, see the CGNAT note in
 [Security](security.md#cgnat).
 
 ## selfupdate spec (`controllers.selfupdate.spec`)

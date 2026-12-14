@@ -11,11 +11,16 @@ User-facing details: [docs/agents.md](docs/agents.md) (JSON, exit codes, MCP) an
   stderr or `journalctl -u hearthctl`, never from stdout.
 - On failure, parse `{"error":{"code","message","hint"}}` and follow the `hint`.
 - Check the exit code: 0 ok, 1 internal, 2 invalid argument, 3 not found,
-  4 unavailable (daemon down), 5 permission denied, 6 timeout, 7 not ready.
+  4 unavailable (daemon down), 5 permission denied, 6 timeout, 7 not ready, 8 conflict.
 - Discover commands and flags with `hearthctl schema` instead of guessing.
 - Never prompt a human when `--json`, `--yes`, or a non-TTY stdin is in effect. Pass
   secrets with `--token-stdin`.
-- Run `hearthctl ddns check` before `hearthctl controller enable ddns`. It is a
+- Read before you write: `hearthctl api-resources`, `hearthctl get <kind>`,
+  `hearthctl get <kind>/<name> -o yaml`. Write with `create`, `patch` (JSON merge patch),
+  or `apply -f -` with full objects; try `--dry-run` first. Keep
+  `metadata.resourceVersion`: a stale one fails with exit 8 (`conflict`); re-read and
+  retry. `edit` is interactive (humans only).
+- Run `hearthctl check ddns` before `hearthctl enable ddns`. It is a
   dry-run and changes nothing.
 - Never read files under `/var/lib/hearthctl/credentials` (or the old `/etc/hearthctl/credentials`). Never print, log, or echo a token.
   Store credentials with `hearthctl auth cloudflare --token-stdin`: it goes through the
@@ -26,11 +31,11 @@ User-facing details: [docs/agents.md](docs/agents.md) (JSON, exit codes, MCP) an
   and the hint `sudo hearthctl install` (or the matching command). Exit 5 on any other
   command means the user is not in the group: `sudo usermod -aG hearthctl <user>`, then
   log in again.
-- `auth` and `ddns check` use the daemon when it is reachable. When it is not, they fall
+- `auth` and `check` use the daemon when it is reachable. When it is not, they fall
   back to direct access, which needs root; otherwise they fail with `unavailable` (exit 4)
   and the hint `sudo systemctl start hearthctl`.
 - `hearthctl auth status` reports whether a token exists. It never shows the value.
-- Removing a DNS record with `ddns remove-record` stops management only. It does not
+- Deleting a DNS record (`hearthctl delete rec/<name>`) stops management only. It does not
   delete anything in Cloudflare.
 
 ### MCP feature servers
@@ -99,21 +104,31 @@ Rules:
 3. Register it in `init()` with `runtime.Register`.
 4. Add a blank import in `cmd/hearthctl/main.go`, so the controller is compiled in and
    registered.
-5. Document it: a section in `docs/DESIGN.md` (spec, reconcile steps, errors, status
+5. **Expose it as resources.** Every controller is a `Controller` object automatically
+   (its spec becomes `spec.settings`). Anything users manage *inside* a controller
+   (records, backup targets, ...) must be its own resource kind, not new CLI flags:
+   register it from the controller package with `resources.RegisterKind` (see
+   `internal/controllers/ddns/resources.go`: `Handler` with `List`/`Apply`/`Delete`,
+   `Owner()`, `OwnedSpecKeys()`, columns, a commented `Template`, `DeleteNote`). Apply
+   edits the config doc in place (comments kept) and calls `env.Touch(<controller>)`
+   so the store validates the spec. The CLI verbs, the TUI and the MCP servers pick
+   the kind up with no further code. Do not add per-feature CLI command groups.
+6. Document it: a section in `docs/DESIGN.md` (spec, reconcile steps, errors, status
    conditions), a config example, and a user section in `docs/configuration.md` (plus one line in README.md's "What it takes care of").
-6. Write tests with a fake `StatusRecorder` (`runtime.NewMemoryStatus` or a hand-written
+7. Write tests with a fake `StatusRecorder` (`runtime.NewMemoryStatus` or a hand-written
    fake). Cover: converged no-op, drift corrected, dry-run makes no writes, ambiguous or
    missing records refused, bad input rejected, and error classification (retryable
    versus auth). Use `httptest` for any HTTP API. Never call the real Cloudflare API in
    tests.
-7. Run `make lint test` before committing.
+8. Run `make lint test` before committing.
 
 ### MCP for a new controller
 
 A controller gets its MCP server (`hearthctl mcp serve <name>`) automatically. It
-always has `<name>_status|reconcile|enable|disable`. If the CLI group has the same name
-as the controller, every leaf command under it also becomes a tool, `<name>_<sub>`,
-with its input schema derived from its args and flags. Set `annotate(cmd, daemon,
+always has `<name>_status|reconcile|enable|disable|check|configure`, plus
+`<name>_get|describe|create|apply|patch|delete` for each resource kind it owns. A
+visible CLI group with the controller's name would add its leaves as `<name>_<sub>`, but
+prefer resource kinds over new command groups. Set `annotate(cmd, daemon,
 mutates, output)` correctly: `mutates` drives `readOnlyHint`. Edit
 `internal/cli/mcp_catalog.go` only for an alias (a CLI group named differently, like
 `self-update`), commands to exclude, extra tools, `openWorldHint` / `idempotentHint`

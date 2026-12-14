@@ -22,10 +22,17 @@ const (
 	ExitPermission  = 5
 	ExitTimeout     = 6
 	ExitNotReady    = 7
+	ExitConflict    = 8
 )
 
 // CodeNotReady is the error code for "controller(s) not Ready" (exit 7).
 const CodeNotReady = api.CodeNotReady
+
+// CodeConflict is the error code for "resource changed since it was read"
+// (stale metadata.resourceVersion; exit 8). Defined here because
+// internal/api/types.go is a frozen contract; the resource store runs in the
+// CLI, so it never crosses the daemon API.
+const CodeConflict = "conflict"
 
 const sudoHint = "re-run with sudo, or set HEARTHCTL_CONFIG / HEARTHCTL_SECRETS_DIR for unprivileged dev use"
 
@@ -62,6 +69,8 @@ func exitCodeForCode(code string) int {
 		return ExitTimeout
 	case CodeNotReady:
 		return ExitNotReady
+	case CodeConflict:
+		return ExitConflict
 	default:
 		return ExitInternal
 	}
@@ -71,7 +80,7 @@ func exitCodeForCode(code string) int {
 func ErrorCodes() []string {
 	return []string{
 		api.CodeInternal, api.CodeInvalidArgument, api.CodeNotFound, api.CodeUnavailable,
-		api.CodePermissionDenied, api.CodeTimeout, CodeNotReady,
+		api.CodePermissionDenied, api.CodeTimeout, CodeNotReady, CodeConflict,
 	}
 }
 
@@ -108,9 +117,9 @@ func normalize(err error) error {
 	case errors.Is(err, secrets.ErrNotFound):
 		return newErr(api.CodeNotFound, "run `hearthctl auth status`", "%v", err)
 	case errors.Is(err, runtime.ErrUnknownController):
-		return newErr(api.CodeNotFound, "run `hearthctl controller list`", "%v", err)
+		return newErr(api.CodeNotFound, "run `hearthctl get controllers`", "%v", err)
 	case errors.Is(err, runtime.ErrControllerDisabled):
-		return newErr(api.CodeInvalidArgument, "enable it first: `hearthctl controller enable <name>`", "%v", err)
+		return newErr(api.CodeInvalidArgument, "enable it first: `hearthctl enable <name>`", "%v", err)
 	}
 	return newErr(api.CodeInternal, "", "%v", err)
 }

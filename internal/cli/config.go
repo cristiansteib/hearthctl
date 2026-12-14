@@ -20,7 +20,7 @@ import (
 
 // defaultConfigTemplate is written by `config init`.
 const defaultConfigTemplate = `# hearthctl configuration. Edit by hand (the daemon reloads it automatically)
-# or with the CLI: hearthctl controller enable|disable, hearthctl ddns ...
+# or with the CLI: hearthctl enable|disable, create, patch, apply ...
 apiVersion: hearthctl/v1
 
 daemon:
@@ -32,9 +32,9 @@ daemon:
 controllers:
   # ddns keeps Cloudflare DNS records pointed at this host's public IP.
   # Setup: hearthctl auth cloudflare
-  #        hearthctl ddns add-record home.example.com --zone example.com
-  #        hearthctl ddns check          # dry-run, no daemon needed
-  #        hearthctl controller enable ddns
+  #        hearthctl create rec home.example.com   # zone discovered
+  #        hearthctl check ddns                    # dry run, changes nothing
+  #        hearthctl enable ddns
   ddns:
     enabled: false
     spec:
@@ -139,7 +139,7 @@ func (e *cliEnv) validateConfig(cfg *config.Config) error {
 			Secrets: e.store(),
 		})
 		if err := ctl.Configure(func(v any) error { return config.DecodeSpec(cc, v) }); err != nil {
-			return newErr(api.CodeInvalidArgument, "fix the spec (`hearthctl config show`); for ddns see `hearthctl ddns add-record --help`", "controller %s: invalid spec: %v", name, err)
+			return newErr(api.CodeInvalidArgument, "fix the spec (`hearthctl config show`); see `hearthctl get controller <name> -o yaml`", "controller %s: invalid spec: %v", name, err)
 		}
 	}
 	return nil

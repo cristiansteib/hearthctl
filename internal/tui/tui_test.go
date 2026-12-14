@@ -2,8 +2,11 @@ package tui
 
 import (
 	"context"
+	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -11,314 +14,540 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/cristiansteib/hearthctl/internal/api"
-	"github.com/cristiansteib/hearthctl/internal/config"
-	"github.com/cristiansteib/hearthctl/internal/controllers/ddns"
-	"github.com/cristiansteib/hearthctl/internal/runtime"
-	"github.com/cristiansteib/hearthctl/internal/secrets"
+	"github.com/cristiansteib/hearthctl/internal/resources"
 )
 
-type fakeClient struct {
-	ctrls    []runtime.ControllerStatus
-	err      error
-	reloads  int
-	zones    []api.Zone
-	zonesErr error
-}
+var update = flag.Bool("update", false, "rewrite testdata/*.golden")
 
-func (f *fakeClient) CloudflareZones(context.Context) ([]api.Zone, error) {
-	return f.zones, f.zonesErr
-}
+var testNow = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
-func (f *fakeClient) Health(context.Context) (api.Health, error) {
-	if f.err != nil {
-		return api.Health{}, f.err
-	}
-	return api.Health{Status: "ok", Version: "test", StartedAt: time.Now(), Controllers: len(f.ctrls)}, nil
-}
-func (f *fakeClient) ListControllers(context.Context) ([]runtime.ControllerStatus, error) {
-	return f.ctrls, f.err
-}
-func (f *fakeClient) GetController(_ context.Context, name string) (runtime.ControllerStatus, error) {
-	if f.err != nil {
-		return runtime.ControllerStatus{}, f.err
-	}
-	for _, c := range f.ctrls {
-		if c.Name == name {
-			return c, nil
-		}
-	}
-	return runtime.ControllerStatus{}, &api.Error{Code: api.CodeNotFound, Message: "no such controller"}
-}
-func (f *fakeClient) Reconcile(ctx context.Context, name string, _ api.ReconcileRequest) (runtime.ControllerStatus, error) {
-	return f.GetController(ctx, name)
-}
-func (f *fakeClient) Events(context.Context, string, int) ([]runtime.Event, error) { return nil, f.err }
-func (f *fakeClient) Reload(context.Context) (api.Health, error) {
-	f.reloads++
-	return api.Health{}, f.err
-}
-
-func (f *fakeClient) CheckController(ctx context.Context, name string) (runtime.ControllerStatus, error) {
-	return f.GetController(ctx, name)
-}
-func (f *fakeClient) ListSecrets(context.Context) ([]secrets.Info, error) { return nil, f.err }
-func (f *fakeClient) PutSecret(context.Context, string, string) (secrets.Info, error) {
-	return secrets.Info{}, f.err
-}
-func (f *fakeClient) DeleteSecret(context.Context, string) error { return f.err }
-
-func testEnv(t *testing.T, c api.Client) *env {
+// newTest builds a model on the fake store with ticks disabled and the editor
+// run synchronously.
+func newTest(t *testing.T, w, h int) (*Model, *fakeStore, *fakeClient) {
 	t.Helper()
-	return newEnv(context.Background(), Options{
-		Client:  c,
-		Paths:   config.Paths{Config: filepath.Join(t.TempDir(), "config.yaml")},
-		Version: "test",
-	})
+	fs := newFakeStore()
+	fc := &fakeClient{started: testNow.Add(-3 * time.Hour)}
+	m := New(context.Background(), Options{Store: fs, Client: fc, Version: "v0.1.0", Host: "raspberrypi"})
+	m.now = func() time.Time { return testNow }
+	m.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+	m.runEditor = func(path string, done func(error) tea.Msg) tea.Cmd {
+		return func() tea.Msg { return done(exec.Command(os.Getenv("EDITOR"), path).Run()) }
+	}
+	m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	drive(t, m, m.Init())
+	return m, fs, fc
 }
 
-// drive runs a command and feeds its message back, ignoring non-data messages.
-func drive(t *testing.T, s screen, cmd tea.Cmd) {
+// drive runs cmd and feeds our own messages back until nothing is left.
+func drive(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
 		return
 	}
-	switch m := cmd().(type) {
+	switch msg := cmd().(type) {
 	case tea.BatchMsg:
-		for _, c := range m {
-			drive(t, s, c)
+		for _, c := range msg {
+			drive(t, m, c)
 		}
-	case dashDataMsg, detailDataMsg, actionDoneMsg:
-		drive(t, s, s.Update(m))
+	case bootMsg, listMsg, headerMsg, docMsg, actionMsg, editReadyMsg, editorDoneMsg, editAppliedMsg, authInfoMsg, authVerifyMsg:
+		_, next := m.Update(msg)
+		drive(t, m, next)
 	}
 }
 
-func TestDashboardRendersControllers(t *testing.T) {
-	now := time.Now()
-	fc := &fakeClient{ctrls: []runtime.ControllerStatus{
-		{Name: "ddns", Enabled: true, Phase: runtime.PhaseReady, LastSuccessTime: &now},
-		{Name: "backups", Phase: runtime.PhaseDisabled},
-		{Name: "bad", Enabled: true, Phase: runtime.PhaseFailed, LastError: "boom happened"},
-	}}
-	d := newDashboard(testEnv(t, fc))
-	drive(t, d, d.Init())
-	v := d.View()
-	for _, want := range []string{"ddns", "backups", "Ready", "Disabled", "Failed", "boom happened", "OK"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("view missing %q:\n%s", want, v)
+func press(t *testing.T, m *Model, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		var msg tea.KeyMsg
+		switch k {
+		case "enter":
+			msg = tea.KeyMsg{Type: tea.KeyEnter}
+		case "esc":
+			msg = tea.KeyMsg{Type: tea.KeyEsc}
+		case "tab":
+			msg = tea.KeyMsg{Type: tea.KeyTab}
+		case "down":
+			msg = tea.KeyMsg{Type: tea.KeyDown}
+		case "ctrl+d":
+			msg = tea.KeyMsg{Type: tea.KeyCtrlD}
+		case "backspace":
+			msg = tea.KeyMsg{Type: tea.KeyBackspace}
+		default:
+			msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+		}
+		_, cmd := m.Update(msg)
+		drive(t, m, cmd)
+	}
+}
+
+func typeText(t *testing.T, m *Model, s string) {
+	t.Helper()
+	for _, r := range s {
+		press(t, m, string(r))
+	}
+}
+
+var ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+
+func plain(m *Model) string { return ansi.ReplaceAllString(m.View(), "") }
+
+// checkFrame asserts the screen is exactly w x h cells at most.
+func checkFrame(t *testing.T, m *Model) string {
+	t.Helper()
+	v := plain(m)
+	lines := strings.Split(v, "\n")
+	if len(lines) != m.h {
+		t.Errorf("%d lines, want %d", len(lines), m.h)
+	}
+	for i, l := range lines {
+		if w := width(l); w > m.w {
+			t.Errorf("line %d is %d wide (max %d): %q", i, w, m.w, l)
 		}
 	}
-	d.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if d.cursor != 1 {
-		t.Errorf("cursor = %d", d.cursor)
-	}
+	return v
 }
 
-func TestDashboardDaemonDown(t *testing.T) {
-	fc := &fakeClient{err: &api.Error{Code: api.CodeUnavailable, Message: "daemon not running", Hint: "sudo systemctl start hearthctl"}}
-	e := testEnv(t, fc)
-	cfg := config.Default()
-	cfg.Controllers["ddns"] = config.ControllerConfig{Enabled: true}
-	if err := config.Save(e.opts.Paths.Config, cfg); err != nil {
-		t.Fatal(err)
+func golden(t *testing.T, name, got string) {
+	t.Helper()
+	p := filepath.Join("testdata", name+".golden")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
 	}
-	d := newDashboard(e)
-	drive(t, d, d.Init())
-	v := d.View()
-	if !strings.Contains(v, "DAEMON NOT RUNNING") || !strings.Contains(v, "systemctl start hearthctl") {
-		t.Errorf("missing banner:\n%s", v)
-	}
-	if !strings.Contains(v, "ddns") {
-		t.Errorf("config fallback row missing:\n%s", v)
-	}
-}
-
-func TestDetailEnableToggleWritesConfig(t *testing.T) {
-	fc := &fakeClient{err: &api.Error{Code: api.CodeUnavailable, Message: "down"}}
-	e := testEnv(t, fc)
-	d := newDetail(e, runtime.ControllerStatus{Name: "backups"})
-
-	drive(t, d, d.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}}))
-	cfg, err := config.Load(e.opts.Paths.Config)
+	want, err := os.ReadFile(p)
 	if err != nil {
+		t.Fatalf("%v (run go test -update)", err)
+	}
+	if string(want) != got {
+		t.Errorf("%s differs (run go test -update to accept):\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
+	}
+}
+
+func recRows(t *testing.T) ([]resources.Column, []row) {
+	fs := newFakeStore()
+	k, _ := fs.Kind("rec")
+	objs, _ := fs.List(context.Background(), "rec")
+	return k.Columns, buildRows(k.Columns, objs)
+}
+
+func TestFitColumns(t *testing.T) {
+	cols, rows := recRows(t)
+	for _, tc := range []struct {
+		width   int
+		hidden  int
+		visible []string
+	}{
+		{160, 0, []string{"Name", "Type", "Zone", "Current", "In sync", "Age"}},
+		{60, 2, []string{"Name", "Type", "Zone", "In sync"}},
+		{40, 3, []string{"Name", "Type", "In sync"}},
+		{30, 4, []string{"Name", "In sync"}},
+	} {
+		l := fitColumns(cols, rows, tc.width)
+		var names []string
+		for _, j := range l.idx {
+			names = append(names, cols[j].Name)
+		}
+		if strings.Join(names, ",") != strings.Join(tc.visible, ",") || l.hidden != tc.hidden {
+			t.Errorf("width %d: visible %v hidden %d, want %v hidden %d", tc.width, names, l.hidden, tc.visible, tc.hidden)
+		}
+		if l.total() > tc.width {
+			t.Errorf("width %d: total %d overflows", tc.width, l.total())
+		}
+	}
+	// Age is right-aligned (numeric), Name is not.
+	l := fitColumns(cols, rows, 160)
+	if !l.right[5] || l.right[0] {
+		t.Errorf("alignment %v", l.right)
+	}
+	// 100 cells fits everything for these rows.
+	if l := fitColumns(cols, rows, 100); l.hidden != 0 || l.total() > 100 {
+		t.Errorf("100: hidden %d total %d", l.hidden, l.total())
+	}
+}
+
+func TestTruncateWideRunes(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"hello", 10, "hello"},
+		{"hello world", 6, "hello…"},
+		{"日本語テキスト", 7, "日本語…"},
+		{"日本語", 6, "日本語"},
+		{"日本語", 5, "日本…"},
+		{"x", 0, ""},
+	} {
+		got := truncate(tc.in, tc.n)
+		if got != tc.want || width(got) > max(tc.n, 0) {
+			t.Errorf("truncate(%q,%d) = %q (w %d), want %q", tc.in, tc.n, got, width(got), tc.want)
+		}
+	}
+	if c := cell("日本語テキスト", 8, false); width(c) != 8 {
+		t.Errorf("cell width %d", width(c))
+	}
+	if c := cell("3h", 5, true); c != "   3h" {
+		t.Errorf("right cell %q", c)
+	}
+}
+
+func TestDefaultKindAndTitle(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	if m.kind.Name != resources.KindDNSRecord {
+		t.Fatalf("default kind %s, want DNSRecord (ddns enabled)", m.kind.Name)
+	}
+	v := checkFrame(t, m)
+	if !strings.Contains(v, "DNSRecords(all)[3]") || strings.Contains(v, "[3] …") {
+		t.Errorf("title:\n%s", v)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+	if v := checkFrame(t, m); !strings.Contains(v, "DNSRecords(all)[3] …") {
+		t.Errorf("narrow title should mark hidden columns:\n%s", v)
+	}
+}
+
+func TestDefaultKindControllersWhenDDNSOff(t *testing.T) {
+	fs := newFakeStore()
+	fs.objs[resources.KindController][0].Spec = node("enabled: false\n")
+	m := New(context.Background(), Options{Store: fs, Client: &fakeClient{err: &api.Error{Code: api.CodeUnavailable, Message: "daemon not running"}}, Host: "h"})
+	m.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+	drive(t, m, m.Init())
+	if m.kind.Name != resources.KindController {
+		t.Fatalf("kind %s", m.kind.Name)
+	}
+	if v := plain(m); !strings.Contains(v, "daemon down") || !strings.Contains(v, "ddns") {
+		t.Errorf("daemon down view:\n%s", v)
+	}
+}
+
+func TestSelectionKeptAcrossRefresh(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	press(t, m, "j")
+	if m.selName != "nas.home.example.com" {
+		t.Fatalf("selected %q", m.selName)
+	}
+	fs.objs[resources.KindDNSRecord] = append([]resources.Object{{Kind: resources.KindDNSRecord, Metadata: resources.Metadata{Name: "aaa.example.com"}}}, fs.objs[resources.KindDNSRecord]...)
+	drive(t, m, m.listCmd())
+	if name, _ := m.selected(); name != "nas.home.example.com" || m.sel != 2 {
+		t.Fatalf("after refresh selected %q at %d", name, m.sel)
+	}
+}
+
+func TestFilter(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	press(t, m, "/")
+	typeText(t, m, "VPN")
+	if n := len(m.visible()); n != 1 {
+		t.Fatalf("visible %d", n)
+	}
+	press(t, m, "enter")
+	if v := plain(m); !strings.Contains(v, "DNSRecords(VPN)[1]") {
+		t.Errorf("title:\n%s", v)
+	}
+	press(t, m, "/")
+	typeText(t, m, "zzz")
+	if v := plain(m); !strings.Contains(v, "Press esc to clear the filter") {
+		t.Errorf("empty filter view:\n%s", v)
+	}
+	press(t, m, "esc")
+	if m.filter != "" || len(m.visible()) != 3 {
+		t.Fatalf("filter not cleared: %q", m.filter)
+	}
+}
+
+func TestCommandAutocomplete(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	for in, want := range map[string]string{"dn": "dnsrecords", "re": "rec", "co": "controllers", "e": "events", "qu": "quit", "dnsrecords": "", "zz": ""} {
+		if got := m.suggest(in); got != want {
+			t.Errorf("suggest(%q) = %q, want %q", in, got, want)
+		}
+	}
+	press(t, m, ":")
+	typeText(t, m, "ev")
+	if v := plain(m); !strings.Contains(v, ":ev█ents") {
+		t.Errorf("prompt:\n%s", v)
+	}
+	press(t, m, "tab", "enter")
+	if m.kind.Name != resources.KindEvent {
+		t.Fatalf("kind %s", m.kind.Name)
+	}
+	press(t, m, ":")
+	typeText(t, m, "nope")
+	press(t, m, "enter")
+	if m.flash.level != "bad" || !strings.Contains(m.flash.text, ":ctl") {
+		t.Errorf("flash %+v", m.flash)
+	}
+	press(t, m, ":")
+	typeText(t, m, "q")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Error(":q did not quit")
+	}
+}
+
+func TestDeleteConfirmOnlyForDeletable(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	press(t, m, "ctrl+d")
+	if m.mode != mConfirm {
+		t.Fatal("no confirm on a deletable kind")
+	}
+	v := plain(m)
+	if !strings.Contains(v, "Delete DNSRecord vpn.example.com?") || !strings.Contains(v, "It is not deleted") {
+		t.Errorf("dialog:\n%s", v)
+	}
+	press(t, m, "n")
+	if m.mode != mNone || len(fs.deleted) != 0 {
+		t.Fatal("n must cancel")
+	}
+	press(t, m, "ctrl+d", "y")
+	if len(fs.deleted) != 1 || fs.deleted[0] != "vpn.example.com" || len(m.rows) != 2 {
+		t.Fatalf("deleted %v rows %d", fs.deleted, len(m.rows))
+	}
+	if !strings.Contains(m.flash.text, "Deleted vpn.example.com") {
+		t.Errorf("flash %q", m.flash.text)
+	}
+	press(t, m, ":")
+	typeText(t, m, "ctl")
+	press(t, m, "enter", "ctrl+d")
+	if m.mode == mConfirm || len(fs.deleted) != 1 {
+		t.Fatal("controllers must not be deletable")
+	}
+}
+
+func TestReadOnlyKindsDisableEditAddDelete(t *testing.T) {
+	m, fs, _ := newTest(t, 140, 30)
+	press(t, m, ":")
+	typeText(t, m, "ev")
+	press(t, m, "enter")
+	t.Setenv("EDITOR", "/nonexistent-editor")
+	press(t, m, "e", "a", "ctrl+d")
+	if fs.applied != 0 || m.mode == mConfirm || m.flash.level != "warn" {
+		t.Fatalf("read-only kind allowed a change: applied=%d mode=%v flash=%+v", fs.applied, m.mode, m.flash)
+	}
+	v := plain(m)
+	for _, bad := range []string{"<e> edit", "<a> add", "<ctrl-d> delete"} {
+		if strings.Contains(v, bad) {
+			t.Errorf("hint %q shown for a read-only kind:\n%s", bad, v)
+		}
+	}
+	if !strings.Contains(v, "<d> describe") {
+		t.Errorf("describe hint missing:\n%s", v)
+	}
+}
+
+// writeEditor writes a fake editor script and points $EDITOR at it.
+func writeEditor(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "editor.sh")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nset -e\nf=\"$1\"\nd="+dir+"\n"+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Controller("backups").Enabled {
-		t.Fatal("expected backups enabled in config")
-	}
-	if !strings.Contains(d.st.text, "enabled") || d.st.isErr {
-		t.Errorf("status line = %+v", d.st)
-	}
+	t.Setenv("EDITOR", p)
+	return dir
+}
 
-	drive(t, d, d.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}}))
-	cfg, _ = config.Load(e.opts.Paths.Config)
-	if !cfg.Controller("backups").DryRun {
-		t.Fatal("expected dry-run on")
+func TestEditErrorReopensEditor(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	dir := writeEditor(t, `
+n=$(cat "$d/count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$d/count"
+ls -l "$f" | cut -c1-10 > "$d/mode"
+if [ $n -eq 1 ]; then sed -i 's/type: A$/type: BOGUS/' "$f"; exit 0; fi
+grep '^# error: ' "$f" > "$d/errors"
+sed -i 's/type: BOGUS$/type: AAAA/' "$f"
+`)
+	press(t, m, "e")
+	b, _ := os.ReadFile(filepath.Join(dir, "count"))
+	if strings.TrimSpace(string(b)) != "2" {
+		t.Fatalf("editor ran %q times, want 2; flash %+v", b, m.flash)
 	}
-	drive(t, d, d.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}}))
-	cfg, _ = config.Load(e.opts.Paths.Config)
-	if cfg.Controller("backups").Enabled {
-		t.Fatal("expected backups disabled again")
+	if b, _ := os.ReadFile(filepath.Join(dir, "mode")); strings.TrimSpace(string(b)) != "-rw-------" {
+		t.Errorf("temp file mode %q", b)
+	}
+	errs, _ := os.ReadFile(filepath.Join(dir, "errors"))
+	if !strings.Contains(string(errs), "spec.type must be A or AAAA") {
+		t.Errorf("reopened file lacks the error header: %q", errs)
+	}
+	o, _ := fs.Get(context.Background(), "rec", "vpn.example.com")
+	if specVal(o, "type") != "AAAA" {
+		t.Errorf("type = %q", specVal(o, "type"))
+	}
+	if !strings.Contains(m.flash.text, "Updated vpn.example.com") || m.busy != 0 {
+		t.Errorf("flash %+v busy %d", m.flash, m.busy)
+	}
+}
+
+func TestEditConflictReopensWithLatest(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	fs.conflict = 1
+	dir := writeEditor(t, `
+n=$(cat "$d/count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$d/count"
+if [ $n -eq 2 ]; then head -3 "$f" > "$d/head"; fi
+sed -i 's/type: A$/type: AAAA/' "$f"
+`)
+	press(t, m, "e")
+	b, _ := os.ReadFile(filepath.Join(dir, "count"))
+	head, _ := os.ReadFile(filepath.Join(dir, "head"))
+	if strings.TrimSpace(string(b)) != "2" || !strings.HasPrefix(string(head), mineHeader+"\n# apiVersion:") {
+		t.Fatalf("runs %q, reopened head %q", b, head)
+	}
+	o, _ := fs.Get(context.Background(), "rec", "vpn.example.com")
+	if specVal(o, "type") != "AAAA" || fs.applied != 1 {
+		t.Errorf("type %q applied %d", specVal(o, "type"), fs.applied)
+	}
+	if got := stripErrors(mineHeader + "\n# x: 1\n" + mineTrailer + "\nkind: A\n"); got != "kind: A\n" {
+		t.Errorf("stripErrors = %q", got)
+	}
+}
+
+func TestEditUnchangedCancels(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	writeEditor(t, "exit 0\n")
+	press(t, m, "e")
+	if fs.applied != 0 || m.flash.text != "Edit cancelled, no changes made" {
+		t.Errorf("applied %d flash %q", fs.applied, m.flash.text)
+	}
+}
+
+func TestEditErrorThenUnchangedCancels(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	writeEditor(t, `
+n=$(cat "$d/count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$d/count"
+if [ $n -eq 1 ]; then sed -i 's/type: A$/type: BOGUS/' "$f"; fi
+`)
+	press(t, m, "e")
+	if fs.applied != 0 || !strings.Contains(m.flash.text, "no valid changes") {
+		t.Errorf("applied %d flash %q", fs.applied, m.flash.text)
+	}
+}
+
+func TestAddFromTemplate(t *testing.T) {
+	m, fs, _ := newTest(t, 120, 30)
+	writeEditor(t, `sed -i 's/home.example.com/new.example.com/' "$f"`+"\n")
+	press(t, m, "a")
+	if _, err := fs.Get(context.Background(), "rec", "new.example.com"); err != nil {
+		t.Fatal(err, m.flash)
+	}
+	if m.selName != "new.example.com" || !strings.Contains(m.flash.text, "Created new.example.com") {
+		t.Errorf("sel %q flash %q", m.selName, m.flash.text)
+	}
+}
+
+func TestToggleAndReconcile(t *testing.T) {
+	m, fs, fc := newTest(t, 120, 30)
+	press(t, m, ":")
+	typeText(t, m, "ctl")
+	press(t, m, "enter", "t")
+	o, _ := fs.Get(context.Background(), "ctl", "ddns")
+	if v, _ := specBool(o, "enabled"); v {
+		t.Fatal("ddns still enabled")
+	}
+	if m.flash.text != "Disabled ddns" {
+		t.Errorf("flash %q", m.flash.text)
+	}
+	press(t, m, ":")
+	typeText(t, m, "rec")
+	press(t, m, "enter", "r")
+	if len(fc.reconciled) != 1 || fc.reconciled[0] != "ddns" {
+		t.Fatalf("reconciled %v", fc.reconciled)
+	}
+	if !strings.HasPrefix(m.flash.text, "Reconciled ddns") || m.busy != 0 {
+		t.Errorf("flash %q busy %d", m.flash.text, m.busy)
+	}
+}
+
+func TestBusyGlyphAnimatesOnlyWhileBusy(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	idle := m.glyph()
+	m.Update(spinMsg{})
+	if m.frame != 0 || m.glyph() != idle {
+		t.Fatal("glyph moved while idle")
+	}
+	m.startBusy()
+	m.Update(spinMsg{})
+	if m.frame != 1 {
+		t.Fatal("glyph static while busy")
+	}
+}
+
+func TestTooSmall(t *testing.T) {
+	m, _, _ := newTest(t, 59, 20)
+	if v := plain(m); !strings.Contains(v, "Terminal too small (need 60x12)") {
+		t.Errorf("view:\n%s", v)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 11})
+	if v := plain(m); !strings.Contains(v, "Terminal too small") {
+		t.Errorf("view:\n%s", v)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 12})
+	checkFrame(t, m)
+}
+
+func TestHeaderCollapses(t *testing.T) {
+	m, _, _ := newTest(t, 120, 19)
+	v := checkFrame(t, m)
+	if strings.Contains(v, "selfupdate Ready") || strings.Contains(v, "<:> command") {
+		t.Errorf("short screen should have a one-line header:\n%s", v)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 99, Height: 30})
+	if v := checkFrame(t, m); strings.Contains(v, "<:> command") || !strings.Contains(v, "selfupdate Ready") {
+		t.Errorf("narrow screen should hide hints:\n%s", v)
+	}
+}
+
+func TestEmptyViewInvites(t *testing.T) {
+	m, fs, _ := newTest(t, 100, 30)
+	fs.objs[resources.KindDNSRecord] = nil
+	drive(t, m, m.listCmd())
+	if v := plain(m); !strings.Contains(v, "No DNS records yet. Press a to add one.") {
+		t.Errorf("view:\n%s", v)
+	}
+}
+
+func TestHelpListsKinds(t *testing.T) {
+	m, _, _ := newTest(t, 100, 40)
+	press(t, m, "?")
+	v := checkFrame(t, m)
+	for _, want := range []string{"Help", ":rec", ":ctl", "read-only", "ctrl-d"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("help missing %q", want)
+		}
+	}
+	press(t, m, "esc")
+	if m.cur() != vTable {
+		t.Fatal("esc did not leave help")
 	}
 }
 
 func TestErrText(t *testing.T) {
-	got := errText(&api.Error{Code: api.CodeUnavailable, Message: "down", Hint: "start it"})
-	if got != "down (hint: start it)" {
+	got := errText(&api.Error{Code: api.CodeUnavailable, Message: "daemon not running", Hint: "sudo systemctl start hearthctl"})
+	if got != "Daemon not running. Try: sudo systemctl start hearthctl" {
 		t.Errorf("got %q", got)
 	}
 }
 
-func TestRenderDetailsGeneric(t *testing.T) {
-	st := newStyles()
-	raw := []byte(`{"observed":{"ipv4":"1.2.3.4"},"records":[{"name":"a.example.com","type":"A","inSync":true},{"name":"b.example.com","type":"A","inSync":false}]}`)
-	out := strings.Join(renderDetails(st, raw, 80), "\n")
-	for _, want := range []string{"observed", "1.2.3.4", "a.example.com", "INSYNC"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
-		}
-	}
-}
-
-func TestRootPushPop(t *testing.T) {
-	fc := &fakeClient{}
-	r := newRoot(testEnv(t, fc))
-	r.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	r.Update(pushMsg{newAuth(r.e)})
-	if len(r.stack) != 2 {
-		t.Fatal("push failed")
-	}
-	r.Update(popMsg{})
-	if len(r.stack) != 1 {
-		t.Fatal("pop failed")
-	}
-	if lines := strings.Count(r.View(), "\n") + 1; lines > 24 {
-		t.Errorf("view has %d lines", lines)
-	}
-}
-
-func TestApplySettingsRoundTrip(t *testing.T) {
-	spec := ddns.DefaultSpec()
-	ns, err := applySettings(spec, settings{Interval: "10m", IPv4: true, IPv6: false, Quorum: "2"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ns.Interval != 10*time.Minute || len(ns.Sources.IPv4) != len(spec.Sources.IPv4) {
-		t.Errorf("unexpected spec %+v", ns)
-	}
-	if _, err := applySettings(spec, settings{Interval: "x", Quorum: "2"}); err == nil {
-		t.Error("expected interval error")
-	}
-}
-
-const tuiCommented = `# my config
-apiVersion: hearthctl/v1
-controllers:
-  # ddns comment
-  ddns:
-    enabled: true # on
-    spec:
-      interval: 5m
-      ipv4: true
-      ipv6: false
-      # records comment
-      records: []
-`
-
-func recordsEnv(t *testing.T, fc *fakeClient) (*env, *records) {
-	t.Helper()
-	e := testEnv(t, fc)
-	if err := os.WriteFile(e.opts.Paths.Config, []byte(tuiCommented), 0o660); err != nil {
-		t.Fatal(err)
-	}
-	r := newRecords(e)
-	r.Update(r.Init()())
-	return e, r
-}
-
-func press(r *records, k tea.KeyMsg) tea.Cmd { return r.Update(k) }
-
-func TestRecordsAddPrefillsZoneAndKeepsComments(t *testing.T) {
-	fc := &fakeClient{zones: []api.Zone{{Name: "example.com"}, {Name: "lab.example.com"}, {Name: "example.co.uk"}}}
-	e, r := recordsEnv(t, fc)
-
-	press(r, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if r.zoneSt != zonesLoading {
-		t.Fatalf("zone state = %v", r.zoneSt)
-	}
-	r.Update(e.zonesCmd()())
-	if r.zoneSt != zonesReady || len(r.zones) != 3 {
-		t.Fatalf("zones %v %v", r.zoneSt, r.zones)
-	}
-	r.form.set("fqdn", "Home.Lab.Example.com")
-	press(r, tea.KeyMsg{Type: tea.KeyTab})
-	if got := r.form.get("zone"); got != "lab.example.com" {
-		t.Fatalf("zone prefill = %q", got)
-	}
-	// Changing the fqdn re-derives an auto-filled zone...
-	r.form.set("fqdn", "nas.example.co.uk")
-	press(r, tea.KeyMsg{Type: tea.KeyTab})
-	if got := r.form.get("zone"); got != "example.co.uk" {
-		t.Fatalf("zone re-derive = %q", got)
-	}
-	// ...but never a zone the user typed.
-	r.form.set("zone", "custom.org")
-	r.form.set("fqdn", "x.example.com")
-	press(r, tea.KeyMsg{Type: tea.KeyTab})
-	if got := r.form.get("zone"); got != "custom.org" {
-		t.Fatalf("user zone overwritten: %q", got)
-	}
-	r.form.set("zone", "")
-	r.form.set("fqdn", "home.example.com")
-	r.lastFQDN = ""
-	cmd := press(r, tea.KeyMsg{Type: tea.KeyCtrlS})
-	if cmd == nil {
-		t.Fatalf("submit rejected: %q", r.formEr)
-	}
-	r.Update(cmd())
-	if r.st.isErr || r.mode != recList || len(r.spec.Records) != 1 || r.spec.Records[0].Zone != "example.com" {
-		t.Fatalf("saved %+v %+v err=%q", r.st, r.spec.Records, r.formEr)
-	}
-
-	// Remove + settings keep working, and every comment survives.
-	r.mode = recConfirm
-	r.Update(r.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})())
-	if len(r.spec.Records) != 0 {
-		t.Fatalf("not removed: %+v", r.spec.Records)
-	}
-	press(r, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
-	r.form.set("interval", "10m")
-	r.Update(press(r, tea.KeyMsg{Type: tea.KeyCtrlS})())
-	if r.spec.Interval != 10*time.Minute {
-		t.Fatalf("settings: %v err=%q %+v", r.spec.Interval, r.formEr, r.st)
-	}
-	b, _ := os.ReadFile(e.opts.Paths.Config)
-	for _, want := range []string{"# my config", "# ddns comment", "# on", "# records comment", "interval: 10m"} {
-		if !strings.Contains(string(b), want) {
-			t.Errorf("lost %q in:\n%s", want, b)
-		}
-	}
-}
-
-func TestRecordsAddZoneLookupFailureFallsBack(t *testing.T) {
-	fc := &fakeClient{zonesErr: &api.Error{Code: api.CodeNotFound, Message: "no Cloudflare token stored", Hint: "hearthctl auth cloudflare"}}
-	e, r := recordsEnv(t, fc)
-	press(r, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	r.Update(e.zonesCmd()())
-	if r.zoneSt != zonesFailed || !strings.Contains(r.View(), "zone lookup failed") {
-		t.Fatalf("state %v view:\n%s", r.zoneSt, r.View())
-	}
-	r.form.set("fqdn", "home.example.com")
-	if cmd := press(r, tea.KeyMsg{Type: tea.KeyCtrlS}); cmd != nil || !strings.Contains(r.formEr, "lookup failed") {
-		t.Fatalf("empty zone must not be guessed: cmd=%v err=%q", cmd != nil, r.formEr)
-	}
-	// Typing the zone still works.
-	r.form.set("zone", "example.com")
-	cmd := press(r, tea.KeyMsg{Type: tea.KeyCtrlS})
-	if cmd == nil {
-		t.Fatalf("rejected: %q", r.formEr)
-	}
-	r.Update(cmd())
-	if len(r.spec.Records) != 1 {
-		t.Fatalf("%+v", r.spec.Records)
+func TestSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		w, h int
+		keys []string
+	}{
+		{"rec_80x24", 80, 24, nil},
+		{"rec_140x40", 140, 40, nil},
+		{"rec_100x30", 100, 30, nil},
+		{"describe_100x30", 100, 30, []string{"d"}},
+		{"yaml_80x24", 80, 24, []string{"y"}},
+		{"ctl_140x40", 140, 40, []string{":", "c", "t", "l", "enter"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, _ := newTest(t, tc.w, tc.h)
+			press(t, m, tc.keys...)
+			golden(t, tc.name, checkFrame(t, m))
+		})
 	}
 }

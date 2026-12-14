@@ -46,7 +46,7 @@ logged. Tokens are not kept in the config file. How to store one:
 
 ## Safety properties
 
-- Nothing external is ever deleted. `ddns remove-record` only stops managing a record.
+- Nothing external is ever deleted. `hearthctl delete rec/<name>` only stops managing a record.
 - Data that fails validation is never written. A record is updated only when
   `quorum` independent sources agree on the address.
 - Every command supports dry-run.
@@ -57,7 +57,7 @@ logged. Tokens are not kept in the config file. How to store one:
 DDNS can only make a host reachable if the router's WAN address is public. Many ISPs
 put customers behind carrier-grade NAT, using addresses in `100.64.0.0/10`. hearthctl
 refuses to publish such an address (`NonPublicIP`). Publishing it would not make the
-host reachable. If `hearthctl ddns check` reports `NonPublicIP`, use
+host reachable. If `hearthctl check ddns` reports `NonPublicIP`, use
 [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
 for inbound access instead.
 

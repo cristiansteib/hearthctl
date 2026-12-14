@@ -385,7 +385,7 @@ func cloneTime(t *time.Time) *time.Time {
 // ---- MemoryStatus ----
 
 // MemoryStatus is an in-memory StatusRecorder for in-process use (e.g.
-// `hearthctl ddns check`). Nothing is persisted.
+// `hearthctl check`). Nothing is persisted.
 type MemoryStatus struct {
 	core   *statusCore
 	events *eventRing

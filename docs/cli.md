@@ -4,36 +4,86 @@ Every command and flag. Back to the [README](../README.md).
 
 Global flags: `--json`, `--config`, `--socket`, `--yes`, `--log-level`.
 
-Commands marked "daemon" need the running service. Without it they fail with
-exit code 4 and the hint `sudo systemctl start hearthctl`. Commands that only edit
-config work without the daemon. `auth` and `ddns check` use the daemon when it is
-reachable; without it they fall back to direct access, which needs root.
+hearthctl works like `kubectl`: everything it manages is a resource with
+`apiVersion`, `kind`, `metadata`, `spec` and (read-only) `status`, and a few verbs act
+on any kind. Name an object as `<kind> <name>` or `<kind>/<name>` (`rec/home.example.com`,
+`ctl/ddns`). Resources are views of the config file plus live status from the daemon;
+see [Resources](#resources).
+
+Commands marked "daemon" need the running service. Without it they fail with exit
+code 4 and the hint `sudo systemctl start hearthctl`. Everything that only edits the
+config works without the daemon (status fields are then empty). `auth` and `check` use
+the daemon when it is reachable; without it they fall back to direct access, which needs
+root.
+
+### Resources
 
 | Command | Purpose |
 |---|---|
-| `hearthctl version` | print the version |
-| `hearthctl schema` | print the whole command tree as JSON (for agents) |
-| `hearthctl daemon [--dry-run]` | run the controller manager (systemd runs this) |
-| `hearthctl status [--check]` | health and all controllers; `--check` exits 7 unless all are Ready |
-| `hearthctl controller list` | list controllers and their phase |
-| `hearthctl controller enable <name> [--dry-run]` | enable a controller in the config; the daemon reloads it |
-| `hearthctl controller disable <name>` | disable a controller in the config |
-| `hearthctl controller describe <name>` | status, conditions, details, recent events |
-| `hearthctl controller reconcile <name> [--wait 30s]` | reconcile now (daemon). A manual reconcile is a full verify: ddns re-reads Cloudflare instead of using its cheap "IP unchanged" fast path, so hand edits in the dashboard show up |
-| `hearthctl events [--controller ddns] [--limit 50]` | recent events (daemon) |
-| `hearthctl config path \| show \| validate \| init` | manage the config file |
-| `hearthctl install [--admin USER]... [--no-start]` | set up the system user, directories, binary and systemd units (root) |
-| `hearthctl uninstall [--purge]` | remove the service, units and binary (root); `--purge` also removes config, state and the user |
+| `hearthctl api-resources` | list kinds, short names, read-only or not |
+| `hearthctl get <kind> [name] [-o table\|wide\|yaml\|json]` | list, or show one. `-o yaml` prints applyable YAML (several objects as `---` documents); `-o json`/`--json` a `List` |
+| `hearthctl describe <kind> <name>` | spec, status, conditions and recent events of one object |
+| `hearthctl create rec <fqdn> [--zone Z] [--type A\|AAAA] [--ttl N] [--proxied] [--create] [--dry-run]` | add a DNS record. The zone is discovered from your Cloudflare account when `--zone` is omitted. Fails with `conflict` if it exists |
+| `hearthctl patch <kind> <name> -p '<merge patch>' [--dry-run]` | change fields with a JSON merge patch (RFC 7386, JSON or YAML): `-p '{"spec":{"ttl":300}}'`; `null` removes a key |
+| `hearthctl apply -f <file\|-> [--dry-run]` | create or update full objects; all documents land in one atomic write, or none |
+| `hearthctl edit <kind> <name>` | open the YAML in `$VISUAL`/`$EDITOR`; saving applies it; on an error the editor reopens with the error on top (interactive only) |
+| `hearthctl delete <kind> <name> [--dry-run] [--resource-version V]` | delete. A DNS record only stops being managed; it stays in Cloudflare |
+
+### Controllers
+
+| Command | Purpose |
+|---|---|
+| `hearthctl enable <controller>` / `disable <controller>` | turn a controller on or off (same as patching `spec.enabled`); the daemon reloads |
+| `hearthctl check [controller]` | dry-run reconcile, changes nothing; exit 7 when not in sync. With a name the JSON is one `CheckOutput`; without, `{"ok":..,"controllers":{name: CheckOutput}}` for every enabled controller plus ddns |
+| `hearthctl reconcile <kind>/<name> [--wait 30s]` | reconcile now (daemon): a controller, or the controller that owns the object (`reconcile rec/home.example.com` runs ddns). A manual reconcile is a full verify: ddns re-reads Cloudflare instead of its "IP unchanged" fast path |
+| `hearthctl status [--check] [--wait-ready 2m]` | health and all controllers; `--check` exits 7 unless all are Ready |
+| `hearthctl logs [-f] [-n 100] [--since "1h ago"]` | the daemon's logs (`journalctl -u hearthctl`; text only). Needs membership in `systemd-journal` (or `adm`), or `sudo` |
+
+### Host and tooling
+
+| Command | Purpose |
+|---|---|
 | `hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]` | store a Cloudflare token (through the daemon) |
 | `hearthctl auth status` | provider, whether a token is stored, its source, verification, and zones (never the token) |
 | `hearthctl auth remove cloudflare` | delete the stored token |
-| `hearthctl ddns add-record <fqdn> [--zone <zone>] [--type A\|AAAA] [--create] [--proxied]` | manage a record. `--zone` is optional: the zone is looked up in your Cloudflare account |
-| `hearthctl ddns remove-record <fqdn> [--type A]` | stop managing a record. Never deletes it in Cloudflare |
-| `hearthctl ddns set --interval 5m --ipv4=true --ipv6=false --quorum 2` | change ddns settings |
-| `hearthctl ddns check` | one-shot dry-run reconcile. Runs in the daemon when reachable, else in-process (root or dev mode) |
-| `hearthctl self-update [--check] [--version vX.Y.Z] [--allow-downgrade]` | update hearthctl from a signed release (root, except `--check`). See [Operations](operations.md#updates) |
-| `hearthctl ui` | interactive terminal UI |
+| `hearthctl config path \| show \| validate \| init` | manage the config file |
+| `hearthctl tui` | interactive terminal UI |
+| `hearthctl install [--admin USER]... [--no-start]` | set up the system user, directories, binary, systemd units, and the agent skill for admins who use Claude Code (root) |
+| `hearthctl uninstall [--purge]` | remove the service, units and binary (root); `--purge` also removes config, state and the user |
+| `hearthctl self-update [--check] [--version vX.Y.Z] [--allow-downgrade]` | update from a signed release (root, except `--check`). See [Operations](operations.md#updates) |
 | `hearthctl mcp serve <feature> \| list \| config [--feature F]... [--ssh user@host]` | MCP servers for AI agents, one per feature (see [MCP](agents.md#mcp-model-context-protocol)) |
+| `hearthctl skill print \| path \| install [--dir DIR] [--user NAME]` | the agent skill (`~/.claude/skills/hearthctl/SKILL.md`) |
+| `hearthctl schema` | the whole command tree as JSON (for agents) |
+| `hearthctl version` | print the version |
+
+`hearthctl daemon [--dry-run]` (the controller manager, started by systemd) is hidden
+from help.
+
+## Resources
+
+| Kind | Short | Plural | What it is | Writable |
+|---|---|---|---|---|
+| `Controller` | `ctl` | `controllers` | one per feature: `spec.enabled`, `spec.dryRun`, `spec.settings` (the controller's config spec, minus what other kinds own). Status: phase, conditions, last success, failures, details | apply/patch/edit; not creatable or deletable |
+| `DNSRecord` | `rec` | `dnsrecords` | a ddns record, named by its fqdn (`<fqdn>/AAAA` for an explicit AAAA next to an A of the same name). Spec: `zone` (empty: discovered), `type`, `proxied`, `ttl`, `create`. Status: current, desired, in sync, reason, record ID | yes |
+| `Event` | `ev` | `events` | what a controller did or noticed, newest first (from the daemon) | read-only |
+| `Secret` | `sec` | `secrets` | a stored credential: provider, present, source (file or systemd credential). Values are never shown; set one with `hearthctl auth cloudflare` | read-only |
+
+```sh
+hearthctl get rec                                   # NAME STATUS ZONE TYPE CURRENT
+hearthctl get rec/home.example.com -o yaml > rec.yaml
+$EDITOR rec.yaml && hearthctl apply -f rec.yaml --dry-run && hearthctl apply -f rec.yaml
+hearthctl patch ctl/ddns -p '{"spec":{"settings":{"interval":"10m"}}}'
+hearthctl get controllers -o yaml | hearthctl apply -f -    # round trip: unchanged
+hearthctl delete rec/old.example.com --dry-run              # prints what delete does not do
+```
+
+**Consistency.** Every write (apply, patch, create, edit, delete, enable, disable) runs
+inside one `config.Update`: under an exclusive lock, validated with the owning
+controller's spec check, and written atomically (temp file, fsync, rename), keeping the
+comments in the file. A multi-document `apply` is all or nothing. Objects from `get`
+carry `metadata.resourceVersion`; applying one that is no longer current fails with
+`conflict` (exit 8) and writes nothing. Without it, the last writer wins. `patch`
+re-reads and retries by itself unless the patch pins a `resourceVersion`.
 
 ## Storing a Cloudflare token
 
@@ -87,15 +137,35 @@ hearthctl auth status
 
 The token itself is never shown. `auth status` verifies the token against Cloudflare
 only when the calling user can read it (root). A group member sees whether a token is
-stored; use `hearthctl ddns check` to test it end to end. Remove the token with
+stored; use `hearthctl check ddns` to test it end to end. Remove the token with
 `hearthctl auth remove cloudflare`.
 
-## Terminal UI (`hearthctl ui`)
+## Terminal UI (`hearthctl tui`)
 
-The dashboard shows health and controllers, refreshing every 2 seconds. Select a
-controller to see its conditions, details, and events. From there you can reconcile,
-enable or disable it, and toggle dry-run. The DDNS screen edits records and pre-fills
-the zone from your Cloudflare zones (empty, with a hint, when the lookup fails). The
-Auth screen shows Cloudflare status and accepts a token with masked input. The TUI also
-works when the daemon is down, showing a banner, and config editing still works. Press
-`?` for help and `q` to quit.
+A full-screen, k9s-style browser for the same resources as `hearthctl get`:
+Controllers (`:ctl`), DNS records (`:rec`), Events (`:ev`) and Secrets (`:sec`). It
+opens on DNS records when ddns is enabled, otherwise on Controllers, and refreshes
+every 2 seconds. The header shows the host, daemon uptime, the public IP and each
+controller's health. When the daemon is down, tables still list what the config holds
+and the status columns show `-`. Edits go through the same validation as
+`hearthctl apply`; a save that fails reopens your editor with the error on top, like
+`kubectl edit`. Tokens are never shown: `a` on Secrets opens the guided Cloudflare
+token prompt (masked input, verified before it is stored).
+
+| Key | Action |
+|---|---|
+| `j` `k` / `↑` `↓`, `PgUp` `PgDn`, `g` `G` | move, page, first or last row |
+| `enter`, `d` | describe the selected object (spec, conditions, recent events) |
+| `y` | show its YAML |
+| `e` | edit in `$VISUAL` / `$EDITOR` (default `vi`); saving applies it |
+| `a` | add a new object from a template (DNS records; Cloudflare token on Secrets) |
+| `ctrl-d` | delete, after a confirmation (DNS records: stops managing only) |
+| `r` | reconcile the owning controller now |
+| `t` | enable or disable a controller |
+| `:` | switch resource, `tab` completes; `:q` quits |
+| `/` | filter rows; `esc` clears |
+| `ctrl-r` | refresh now |
+| `esc`, `q` | back; `q` on the main table quits |
+| `?` | help |
+
+Keys that do not apply to a resource (for example `e` on Events) are not offered.

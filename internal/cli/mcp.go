@@ -190,7 +190,7 @@ func (e *cliEnv) callMCPTool(def mcpToolDef, args map[string]any, log *slog.Logg
 		return mcp.TextResult(api.ErrorResponse{Error: *aerr}, true)
 	}
 	var out, errb bytes.Buffer
-	code := run(argv, strings.NewReader(""), &out, &errb, e.version)
+	code := run(argv, strings.NewReader(def.stdinValue(args)), &out, &errb, e.version)
 	if errb.Len() > 0 {
 		log.Debug("tool stderr", "tool", def.tool.Name, "stderr", strings.TrimSpace(errb.String()))
 	}
@@ -240,6 +240,12 @@ func (d mcpToolDef) argv(args map[string]any, extra []string) ([]string, *api.Er
 			}
 			continue
 		}
+		if p.kind == "stdin" {
+			if _, ok := v.(string); !ok {
+				return nil, newErr(api.CodeInvalidArgument, hint, "argument %q: want a string", p.prop)
+			}
+			continue
+		}
 		vals, err := mcpValues(p, v)
 		if err != nil {
 			return nil, newErr(api.CodeInvalidArgument, hint, "argument %q: %v", p.prop, err)
@@ -255,6 +261,15 @@ func (d mcpToolDef) argv(args map[string]any, extra []string) ([]string, *api.Er
 	argv = append(append(argv, extra...), "--")
 	argv = append(argv, d.spec.bound...)
 	return append(argv, pos...), nil
+}
+
+// stdinValue is the tool's stdin argument ("" when it has none).
+func (d mcpToolDef) stdinValue(args map[string]any) string {
+	if d.spec.stdin == "" {
+		return ""
+	}
+	s, _ := args[d.spec.stdin].(string)
+	return s
 }
 
 func mcpValues(p mcpParam, v any) ([]string, error) {

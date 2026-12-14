@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/cristiansteib/hearthctl/internal/mcp"
+	"github.com/cristiansteib/hearthctl/internal/resources"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
 
@@ -18,11 +19,13 @@ import (
 // aliases, extra tools, annotation and instruction overrides.
 //
 // Naming rule: a tool is named after its CLI path in snake_case. Core tools are
-// unprefixed (`controller list` → controller_list). Feature tools carry the
-// feature (controller) name as prefix: the feature's CLI group is replaced by
-// the feature name (`ddns add-record` → ddns_add_record, `self-update --check`
-// → selfupdate_check), and every feature gets <f>_status, <f>_reconcile,
-// <f>_enable and <f>_disable bound to its controller.
+// unprefixed (`api-resources` → api_resources). Feature tools carry the
+// feature (controller) name as prefix. Every feature gets <f>_status,
+// <f>_reconcile, <f>_enable, <f>_disable, <f>_check and <f>_configure bound to
+// its Controller object, plus get/describe/create/apply/patch/delete
+// pre-scoped to the resource kinds it owns (resources.KindsOwnedBy). A
+// visible CLI group named like the feature adds its leaves; aliases such as
+// `self-update` are mapped in mcpFeatureCatalog.
 
 const mcpCoreFeature = "core"
 
@@ -30,35 +33,43 @@ const mcpCoreFeature = "core"
 // tools: long-running, interactive, root-only, self-referential, or carrying
 // secrets through the agent's context.
 var mcpNever = []string{
-	"daemon", "ui", "install", "uninstall", "mcp", "schema", "self-update",
-	"auth cloudflare", "auth remove", "config init",
+	"daemon", "tui", "install", "uninstall", "mcp", "schema", "self-update",
+	"auth cloudflare", "auth remove", "config init", "edit", "skill", "logs",
 }
 
 // mcpCoreTools are the generic tools of the core server (CLI paths).
 var mcpCoreTools = []string{
-	"status", "version",
-	"controller list", "controller describe", "controller enable", "controller disable", "controller reconcile",
-	"events", "config show", "config validate", "auth status",
+	"status", "version", "api-resources", "get", "describe", "create", "apply", "patch", "delete",
+	"enable", "disable", "reconcile", "check", "config show", "config validate", "auth status",
+}
+
+// mcpToolOverrides adjust tools derived from a CLI path.
+var mcpToolOverrides = map[string]mcpToolSpec{
+	// --json always wins; -o is for humans.
+	"get": {flags: []string{}},
+	// The manifest travels as the tool's `manifest` argument, fed to stdin.
+	"apply": {fixed: []string{"--filename=-"}, flags: []string{"dry-run"}, stdin: "manifest"},
+	"patch": {flags: []string{"patch", "dry-run"}},
 }
 
 // mcpOpenWorld: commands that reach the internet.
 var mcpOpenWorld = map[string]bool{
-	"controller reconcile": true, "ddns check": true, "self-update": true, "auth status": true,
+	"self-update": true, "auth status": true, "reconcile": true, "check": true, "create": true,
 }
 
 // mcpIdempotent: mutating commands that are safe to repeat with the same input.
 var mcpIdempotent = map[string]bool{
-	"controller enable": true, "controller disable": true, "controller reconcile": true,
-	"ddns add-record": true, "ddns remove-record": true, "ddns set": true,
+	"apply": true, "patch": true, "enable": true, "disable": true, "reconcile": true,
 }
 
 // mcpToolSpec describes one tool on top of a cobra command.
 type mcpToolSpec struct {
 	name  string
-	path  string   // cobra path below the root, e.g. "controller enable"
+	path  string   // cobra path below the root, e.g. "config show"
 	bound []string // leading positional args fixed by the catalog
 	fixed []string // flags always passed, e.g. --check
 	flags []string // non-nil: only these flags are exposed
+	stdin string   // input property passed to the command on stdin (never through a shell)
 	descr string   // overrides cmd.Short
 	ann   *mcp.Annotations
 }
@@ -74,8 +85,8 @@ type mcpFeatureOverride struct {
 var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 	"ddns": {
 		instructions: []string{
-			"Add records with ddns_add_record, then run ddns_check (a dry-run that changes nothing; exit 7 means not in sync) before ddns_enable.",
-			"ddns_remove_record only stops managing a record; it never deletes anything in Cloudflare.",
+			"Add records with ddns_create (zone discovered) or ddns_apply, change them with ddns_patch, then run ddns_check (a dry-run that changes nothing; not ok means not in sync) before ddns_enable.",
+			"ddns_delete only stops managing a record; it never deletes anything in Cloudflare.",
 			"Cloudflare token: never ask for it or pass it through a tool. Ask the human to run `hearthctl auth cloudflare` on the host; core's auth_status shows whether one is stored.",
 		},
 	},
@@ -91,6 +102,12 @@ var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 			ann:   &mcp.Annotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
 		}},
 	},
+}
+
+func mcpCoreToolSpec(path string) mcpToolSpec {
+	spec := mcpToolOverrides[path]
+	spec.name, spec.path = snake(path), path
+	return spec
 }
 
 // mcpParam maps one input property to a positional arg or a flag.
@@ -151,9 +168,10 @@ func mcpExcluded(path string, extra []string) bool {
 
 // buildMCPFeatures returns core plus one feature per registered controller, sorted by name after core.
 func buildMCPFeatures(root *cobra.Command, regs map[string]runtime.Registration) []mcpFeature {
-	core := mcpFeature{Name: mcpCoreFeature, Description: "generic hearthctl tools: health, controllers, events, config, auth status, feature discovery"}
+	core := mcpFeature{Name: mcpCoreFeature, Description: "generic hearthctl tools: health, resources (get/describe/create/apply/patch/delete), controllers (enable/disable/reconcile/check), config, auth status, feature discovery"}
 	for _, p := range mcpCoreTools {
-		core.add(root, mcpToolSpec{name: snake(p), path: p})
+		spec := mcpCoreToolSpec(p)
+		core.add(root, spec)
 	}
 	core.add(root, mcpToolSpec{
 		name: "features", path: "mcp list", flags: []string{},
@@ -162,7 +180,8 @@ func buildMCPFeatures(root *cobra.Command, regs map[string]runtime.Registration)
 	})
 	core.Instructions = strings.Join([]string{
 		"hearthctl keeps this host in its desired state with controllers run by a daemon. This core server has the generic tools; each controller has its own MCP server.",
-		"Call `status` first. Call `features` to list the per-controller servers (e.g. `hearthctl mcp serve ddns`) and attach only the one you need.",
+		"Call `status` first. Resources: `api_resources` lists kinds; `get` and `describe` read (events: get kind=events); `create`, `patch` (JSON merge patch), `apply` (full objects as `manifest`), `delete` write; `enable`/`disable`/`reconcile`/`check` act on controllers. Use dry_run first. A stale metadata.resourceVersion fails with code conflict: re-read and retry.",
+		"Call `features` to list the per-controller servers (e.g. `hearthctl mcp serve ddns`) and attach only the one you need.",
 		mcpResultLine,
 		"Credentials: never ask for or pass a token. Ask the human to run `hearthctl auth cloudflare` on the host; `auth_status` shows whether one is stored.",
 		mcpSudoLine,
@@ -191,15 +210,53 @@ func buildMCPFeature(root *cobra.Command, name string, reg runtime.Registration)
 	if ov.description != "" {
 		f.Description = ov.description
 	}
-	bound := []string{name}
-	f.add(root, mcpToolSpec{name: name + "_status", path: "controller describe", bound: bound,
-		descr: "Show the " + name + " controller's phase, conditions, details and recent events (needs the daemon)"})
-	f.add(root, mcpToolSpec{name: name + "_reconcile", path: "controller reconcile", bound: bound,
+	// Extras first: they win over a generic tool of the same name.
+	for _, x := range ov.extra {
+		f.add(root, x)
+	}
+	ctl := []string{"controller", name}
+	f.add(root, mcpToolSpec{name: name + "_status", path: "describe", bound: ctl,
+		descr: "Show the " + name + " controller: spec, phase, conditions, details and recent events"})
+	f.add(root, mcpToolSpec{name: name + "_reconcile", path: "reconcile", bound: ctl,
 		descr: "Reconcile the " + name + " controller now and wait for the result (needs the daemon)"})
-	f.add(root, mcpToolSpec{name: name + "_enable", path: "controller enable", bound: bound,
+	f.add(root, mcpToolSpec{name: name + "_enable", path: "enable", bound: []string{name},
 		descr: "Enable the " + name + " controller in the config file (the daemon reloads it)"})
-	f.add(root, mcpToolSpec{name: name + "_disable", path: "controller disable", bound: bound,
+	f.add(root, mcpToolSpec{name: name + "_disable", path: "disable", bound: []string{name},
 		descr: "Disable the " + name + " controller in the config file"})
+	f.add(root, mcpToolSpec{name: name + "_check", path: "check", bound: []string{name},
+		descr: "Dry-run reconcile of " + name + " (changes nothing; not ok = not in sync)"})
+	f.add(root, mcpToolSpec{name: name + "_configure", path: "patch", bound: ctl, flags: []string{"patch", "dry-run"},
+		descr: "Change the " + name + " Controller with a JSON merge patch, e.g. {\"spec\":{\"settings\":{\"interval\":\"10m\"}}} or {\"spec\":{\"dryRun\":true}}"})
+
+	// Resource verbs pre-scoped to the kinds this controller owns.
+	owned := resources.KindsOwnedBy(name)
+	for _, k := range owned {
+		sfx, plural := "", strings.ToLower(k.Plural)
+		if len(owned) > 1 {
+			sfx = "_" + plural
+		}
+		b := []string{plural}
+		f.add(root, mcpToolSpec{name: name + "_get" + sfx, path: "get", bound: b, flags: []string{},
+			descr: "List " + k.Plural + " (or get one by name) as hearthctl/v1 " + k.Name + " objects"})
+		f.add(root, mcpToolSpec{name: name + "_describe" + sfx, path: "describe", bound: b,
+			descr: "Show one " + k.Name + " with its status and recent events"})
+		if k.Creatable && k.Name == resources.KindDNSRecord {
+			f.add(root, mcpToolSpec{name: name + "_create" + sfx, path: "create", bound: b,
+				descr: "Create a " + k.Name + " (fails with conflict if it exists; then use " + name + "_patch" + sfx + ")"})
+		}
+		f.add(root, mcpToolSpec{name: name + "_apply" + sfx, path: "apply", stdin: "manifest",
+			fixed: []string{"--filename=-", "--only-kind=" + k.Name}, flags: []string{"dry-run"},
+			descr: "Create or update " + k.Name + " objects from a YAML/JSON manifest (only kind " + k.Name + "; all or nothing)"})
+		f.add(root, mcpToolSpec{name: name + "_patch" + sfx, path: "patch", bound: b, flags: []string{"patch", "dry-run"},
+			descr: "Change one " + k.Name + " with a JSON merge patch, e.g. {\"spec\":{\"ttl\":300}}"})
+		if k.Deletable {
+			descr := "Delete a " + k.Name
+			if k.DeleteNote != "" {
+				descr += ". " + strings.TrimSuffix(k.DeleteNote, ".")
+			}
+			f.add(root, mcpToolSpec{name: name + "_delete" + sfx, path: "delete", bound: b, descr: descr})
+		}
+	}
 
 	group := ov.group
 	if group == "" {
@@ -222,13 +279,10 @@ func buildMCPFeature(root *cobra.Command, name string, reg runtime.Registration)
 		}
 		walk(g)
 	}
-	for _, x := range ov.extra {
-		f.add(root, x)
-	}
 
 	lines := []string{
 		fmt.Sprintf("This server manages the hearthctl %q controller: %s.", name, f.Description),
-		fmt.Sprintf("Call `%s_status` first. Config-editing tools work without the daemon; %s_status and %s_reconcile need it (exit 4 unavailable: ask the human to run `sudo systemctl start hearthctl`).", name, name, name),
+		fmt.Sprintf("Call `%s_status` first. Config-editing tools work without the daemon; %s_reconcile needs it (exit 4 unavailable: ask the human to run `sudo systemctl start hearthctl`). Status fields are empty while the daemon is down.", name, name),
 	}
 	lines = append(lines, ov.instructions...)
 	lines = append(lines, mcpResultLine, mcpSudoLine)
@@ -289,6 +343,11 @@ func (f *mcpFeature) add(root *cobra.Command, spec mcpToolSpec) {
 		def.params = append(def.params, p)
 	})
 
+	if spec.stdin != "" {
+		props[spec.stdin] = map[string]any{"type": "string", "description": "YAML or JSON manifest: one or more hearthctl/v1 objects (documents separated by ---), as printed by get"}
+		required = append(required, spec.stdin)
+		def.params = append(def.params, mcpParam{prop: spec.stdin, kind: "stdin", required: true})
+	}
 	schema := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 	if len(required) > 0 {
 		schema["required"] = required
@@ -299,6 +358,9 @@ func (f *mcpFeature) add(root *cobra.Command, spec mcpToolSpec) {
 		descr = c.Short
 	}
 	cli := append(append(append([]string{"hearthctl"}, strings.Fields(spec.path)...), spec.bound...), spec.fixed...)
+	if spec.stdin != "" {
+		cli = append(cli, "<", spec.stdin)
+	}
 	descr += ". CLI: `" + strings.Join(cli, " ") + " --json`"
 	if o := c.Annotations[annOutput]; o != "" && !strings.HasPrefix(spec.path, "mcp ") {
 		descr += "; returns " + o

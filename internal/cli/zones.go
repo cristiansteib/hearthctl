@@ -10,7 +10,7 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/controllers/ddns"
 )
 
-const hintPassZone = "pass --zone <zone> to skip zone discovery"
+const hintPassZone = "pass --zone <zone> (or set spec.zone) to skip zone discovery"
 
 // cloudflareZoneNames lists the Cloudflare zones the stored token can read:
 // through the daemon (which owns the credentials) when it is reachable,

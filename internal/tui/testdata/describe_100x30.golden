@@ -1,0 +1,30 @@
+ hearthctl v0.1.0   raspberrypi   daemon up 3h   ip 198.51.100.20    <esc> back  <e> edit          ◝
+ ddns Ready   selfupdate Ready                                       <y> yaml    <r> reconcile    
+┌────────────────────────────── Describe(dnsrecords/vpn.example.com) ──────────────────────────────┐
+│ Name:      vpn.example.com                                                                       │
+│ Kind:      DNSRecord                                                                             │
+│ Owner:     ddns                                                                                  │
+│                                                                                                  │
+│ Spec                                                                                             │
+│   zone: example.com                                                                              │
+│   type: A                                                                                        │
+│                                                                                                  │
+│ Status                                                                                           │
+│   age: 3h                                                                                        │
+│   current: 203.0.113.7                                                                           │
+│   inSync: "yes"                                                                                  │
+│                                                                                                  │
+│ Events                                                                                           │
+│    Age  Reason        Message                                                                    │
+│     3h  Updated       updated vpn.example.com A 203.0.113.7                                      │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ <dnsrecords> <describe>
