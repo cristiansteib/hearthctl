@@ -573,7 +573,7 @@ func (c *controller) finish(d Details, statuses []*RecordStatus, problems []*Rec
 	delete(c.lastNotes, "_problem")
 
 	if pending > 0 {
-		msg := fmt.Sprintf("dry-run: %d of %d records would change", pending, len(statuses))
+		msg := fmt.Sprintf("dry-run: %d of %s would change", pending, records(len(statuses)))
 		// Pending writes are the expected outcome of a dry run, not a fault:
 		// the controller is healthy, it just was told not to write.
 		set(runtime.ConditionReady, runtime.ConditionTrue, ReasonDryRun, msg)
@@ -583,7 +583,7 @@ func (c *controller) finish(d Details, statuses []*RecordStatus, problems []*Rec
 
 	// No relative time in the message: it would change (and be persisted) on
 	// every fast-path run. Details.LastFullVerify has the time.
-	msg := fmt.Sprintf("%d records in sync", len(statuses))
+	msg := records(len(statuses)) + " in sync"
 	set(runtime.ConditionReady, runtime.ConditionTrue, ReasonInSync, msg)
 	set(runtime.ConditionDegraded, runtime.ConditionFalse, ReasonInSync, "")
 	// Re-verify fully within the hour even if the resync interval is longer.
@@ -637,4 +637,12 @@ func sameAddr(content, desired string) bool {
 	a, err1 := netip.ParseAddr(strings.TrimSpace(content))
 	b, err2 := netip.ParseAddr(desired)
 	return err1 == nil && err2 == nil && a.Unmap() == b.Unmap()
+}
+
+// records counts records in words: "1 record", "2 records".
+func records(n int) string {
+	if n == 1 {
+		return "1 record"
+	}
+	return fmt.Sprintf("%d records", n)
 }

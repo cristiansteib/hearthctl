@@ -164,6 +164,7 @@ func (e *cliEnv) spawnController(name string) *execpkg.Cmd {
 		args = append([]string{"--config", e.configFlag}, args...)
 	}
 	cmd := execpkg.Command(exe, args...)
+	cmd.Args[0] = "hearthctl" // ps shows `hearthctl controller-host <name>`, not /proc/self/exe
 	cmd.Stderr = e.err
 	return cmd
 }

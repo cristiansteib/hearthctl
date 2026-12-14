@@ -214,7 +214,7 @@ as_alice "hearthctl get ctl/ddns -o json" | json 'd["status"]["phase"]' | grep -
 log "controller processes"
 ctl_pid() { as_alice "hearthctl get ctl/$1 -o json" | json 'd["status"]["process"]["pid"]'; }
 cpid=$(ctl_pid ddns)
-[ -n "$cpid" ] && [ "$cpid" != "$(daemon_pid)" ] && tr '\0' ' ' </proc/"$cpid"/cmdline | grep -q "controller-host ddns" && ok "ddns runs in its own process ($cpid)" || fail "ddns process: $cpid"
+[ -n "$cpid" ] && [ "$cpid" != "$(daemon_pid)" ] && tr '\0' ' ' </proc/"$cpid"/cmdline | grep -q "^hearthctl controller-host ddns" && ok "ddns runs in its own process ($cpid)" || fail "ddns process: $cpid"
 [ "$(awk '{print $4}' /proc/"$cpid"/stat)" = "$(daemon_pid)" ] && ok "  child of the daemon" || fail "parent of $cpid"
 [ "$(stat -c %U /proc/"$cpid")" = hearthctl ] && ok "  runs as hearthctl" || fail "owner of $cpid"
 [ "$(ctl_pid selfupdate)" != "$cpid" ] && ok "  selfupdate has a process of its own" || fail "shared process"
