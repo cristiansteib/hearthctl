@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
 )
 
@@ -137,7 +138,7 @@ func (c *statusCore) SetCondition(cond Condition) {
 
 // StableDetailer is optionally implemented by a value passed to SetDetails.
 // StableDetails returns the same details without the fields that move on
-// every reconcile (observation timestamps and the like): status.json is only
+// every reconcile (observation timestamps and the like): status.jsonc is only
 // rewritten when the stable form, a condition, a counter or the events change,
 // which keeps an idle daemon from writing to (SD-card) storage.
 type StableDetailer interface{ StableDetails() any }
@@ -220,7 +221,7 @@ func (c *statusCore) stableLocked() []byte {
 	return c.stable
 }
 
-// persisted returns the status as stored in status.json, and the same status
+// persisted returns the status as stored in status.jsonc, and the same status
 // without the fields that move on every reconcile: the form compared to decide
 // whether a write is needed.
 func (c *statusCore) persisted() (full, stable ControllerStatus) {
@@ -429,8 +430,12 @@ type statusFile struct {
 	Events      []Event                     `json:"events"`
 }
 
+// statusHeader is the leading comment of status.jsonc.
+const statusHeader = "hearthctl daemon status: controller conditions, details and recent events.\n" +
+	"Written by the hearthctl daemon, which rewrites this file; edits are lost. Safe to delete."
+
 // statusBook owns all controller status cores plus the shared event ring and
-// persists them (debounced, atomic) to <state>/status.json.
+// persists them (debounced, atomic, JSONC) to <state>/status.jsonc.
 type statusBook struct {
 	path   string
 	log    *slog.Logger
@@ -479,7 +484,7 @@ func (b *statusBook) core(name, desc string) *statusCore {
 	return c
 }
 
-// load reads status.json; must be called before cores are created.
+// load reads status.jsonc; must be called before cores are created.
 func (b *statusBook) load() error {
 	data, err := os.ReadFile(b.path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -489,7 +494,7 @@ func (b *statusBook) load() error {
 		return err
 	}
 	var f statusFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	if err := jsonc.Unmarshal(data, &f); err != nil {
 		return err
 	}
 	b.mu.Lock()
@@ -535,7 +540,7 @@ func (b *statusBook) flushLogged(final bool) {
 	}
 }
 
-// flush writes status.json unless nothing worth keeping changed since the
+// flush writes status.jsonc unless nothing worth keeping changed since the
 // last write: the reconcile timestamps and volatile details (StableDetailer)
 // alone do not cause a write, except on the final flush at shutdown.
 func (b *statusBook) flush(final bool) error {
@@ -546,7 +551,7 @@ func (b *statusBook) flush(final bool) error {
 		f.Controllers[name], k.Controllers[name] = c.persisted()
 	}
 	b.mu.Unlock()
-	data, err := json.Marshal(f)
+	data, err := jsonc.Marshal(f, statusHeader)
 	if err != nil {
 		return err
 	}

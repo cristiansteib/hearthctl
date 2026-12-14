@@ -12,9 +12,10 @@ The CLI and the TUI edit the file in place, so the comments and key order that
 commands. Every edit is validated with the controller's own spec check before the file
 is replaced. (Blank lines between sections are not kept.)
 
-Tokens and other secrets are not stored in this file. They live in
+Tokens and other secrets are not stored in this file. They live encrypted in
 `/var/lib/hearthctl/credentials/` (mode 0700, owned by the `hearthctl` user) and are
-managed through the daemon (`hearthctl auth ...`). See [Security](security.md).
+managed through the daemon (`hearthctl auth ...`). See
+[Security](security.md#encryption-at-rest).
 
 ## Example
 

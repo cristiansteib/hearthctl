@@ -2,9 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +34,11 @@ type fakeSystem struct {
 	owners  map[string][2]int
 	env     map[string]string
 	exe     string
+	// systemd-creds fake: has["systemd-creds"] enables it; credsErr makes
+	// encrypt fail; tpm2 makes has-tpm2 succeed.
+	credsErr error
+	tpm2     bool
+	stdins   [][]byte // what went through Pipe (never argv)
 }
 
 func newFakeSystem(t *testing.T) *fakeSystem {
@@ -58,9 +63,10 @@ func newFakeSystem(t *testing.T) *fakeSystem {
 func (f *fakeSystem) installer() *Installer {
 	return &Installer{
 		Root: f.root, Euid: 0, Exe: f.exe, Version: "vtest",
-		Env: func(k string) string { return f.env[k] },
-		Has: func(n string) bool { return f.has[n] },
-		Run: f.run,
+		Env:  func(k string) string { return f.env[k] },
+		Has:  func(n string) bool { return f.has[n] },
+		Run:  f.run,
+		Pipe: f.pipe,
 		LookupUser: func(n string) (int, int, bool) {
 			uid, ok := f.users[n]
 			gid := f.groups[ServiceUser]
@@ -103,6 +109,10 @@ func (f *fakeSystem) run(_ context.Context, name string, args ...string) ([]byte
 		delete(f.users, args[0])
 	case "groupdel":
 		delete(f.groups, args[0])
+	case "systemd-creds":
+		if args[0] == "has-tpm2" && !f.tpm2 {
+			return []byte("partial"), errors.New("exit status 1")
+		}
 	case "systemctl":
 		switch args[0] {
 		case "is-active":
@@ -118,6 +128,51 @@ func (f *fakeSystem) run(_ context.Context, name string, args ...string) ([]byte
 		return nil, fmt.Errorf("unexpected command %q", name)
 	}
 	return nil, nil
+}
+
+// pipe fakes `systemd-creds encrypt|decrypt --name=... - -`: "sealing" is a
+// reversible encoding, so tests can unseal what install wrote.
+func (f *fakeSystem) pipe(_ context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+	f.cmds = append(f.cmds, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+	f.stdins = append(f.stdins, slices.Clone(stdin))
+	if name != "systemd-creds" || !slices.Contains(args, "--name="+secrets.DataKeyName) || !slices.Equal(args[len(args)-2:], []string{"-", "-"}) {
+		return nil, fmt.Errorf("unexpected pipe %s %v", name, args)
+	}
+	switch args[0] {
+	case "encrypt":
+		if f.credsErr != nil {
+			return nil, f.credsErr
+		}
+		return append([]byte("SEALED:"), hex.EncodeToString(stdin)...), nil
+	case "decrypt":
+		rest, ok := strings.CutPrefix(string(stdin), "SEALED:")
+		if !ok {
+			return nil, errors.New("not a credential")
+		}
+		return hex.DecodeString(rest)
+	}
+	return nil, fmt.Errorf("unexpected systemd-creds %v", args)
+}
+
+// dataKey returns the installed key (sealed or plain) as the daemon would get it.
+func (f *fakeSystem) dataKey(t *testing.T) []byte {
+	t.Helper()
+	if b, err := os.ReadFile(f.path(installSealedKey)); err == nil {
+		k, err := f.pipe(context.Background(), b, "systemd-creds", "decrypt", "--name="+secrets.DataKeyName, "-", "-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	k, err := os.ReadFile(f.path(installPlainKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func (f *fakeSystem) store(t *testing.T) *secrets.EncryptedStore {
+	return secrets.NewEncryptedStore(f.path(installCredsDir), secrets.StaticKey(f.dataKey(t)))
 }
 
 func (f *fakeSystem) ran(prefix string) int {
@@ -186,8 +241,24 @@ func TestInstallFresh(t *testing.T) {
 	if installCredsDir != "/var/lib/hearthctl/credentials" {
 		t.Fatalf("credentials dir %s", installCredsDir)
 	}
-	if _, err := os.Stat(f.path(legacyCredsDir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(f.path("/etc/hearthctl/credentials")); !os.IsNotExist(err) {
 		t.Fatal("credentials dir created under /etc/hearthctl")
+	}
+	// No systemd-creds here: the key file fallback.
+	a := actionFor(out, "data-key", "")
+	if a == nil || !a.Changed || a.Target != installPlainKey || a.Detail != "key file (systemd-creds unavailable)" {
+		t.Fatalf("data-key: %+v", a)
+	}
+	checks = append(checks, struct {
+		path string
+		mode os.FileMode
+		own  [2]int
+	}{installPlainKey, 0o400, [2]int{uid, gid}})
+	if k := f.dataKey(t); len(k) != secrets.KeySize {
+		t.Fatalf("key length %d", len(k))
+	}
+	if b, _ := os.ReadFile(f.path(dataKeyDropIn)); !strings.Contains(string(b), "\nLoadCredential=hearthctl-data-key:/etc/hearthctl/data.key\n") {
+		t.Fatalf("drop-in:\n%s", b)
 	}
 	for _, c := range checks {
 		fi, err := os.Stat(f.path(c.path))
@@ -369,7 +440,7 @@ func TestUninstall(t *testing.T) {
 	if _, err := in.Install(context.Background(), installOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(f.path("/var/lib/hearthctl/status.json"), []byte("{}"), 0o640)
+	os.WriteFile(f.path("/var/lib/hearthctl/status.jsonc"), []byte("{}"), 0o640)
 
 	out, err := in.Uninstall(context.Background(), false)
 	if err != nil {
@@ -378,12 +449,12 @@ func TestUninstall(t *testing.T) {
 	if !out.Changed || out.Purged || len(out.Kept) != 3 {
 		t.Fatalf("%+v", out)
 	}
-	for _, p := range []string{installBinPath, filepath.Join(installUnitDir, "hearthctl.service"), filepath.Join(installUnitDir, "hearthctl-update.path")} {
+	for _, p := range []string{installBinPath, filepath.Join(installUnitDir, "hearthctl.service"), filepath.Join(installUnitDir, "hearthctl-update.path"), dataKeyDropIn} {
 		if _, err := os.Stat(f.path(p)); !os.IsNotExist(err) {
 			t.Errorf("%s not removed", p)
 		}
 	}
-	for _, p := range []string{config.DefaultConfigPath, "/var/lib/hearthctl/status.json"} {
+	for _, p := range []string{config.DefaultConfigPath, "/var/lib/hearthctl/status.jsonc", installPlainKey} {
 		if _, err := os.Stat(f.path(p)); err != nil {
 			t.Errorf("%s was removed without --purge", p)
 		}
@@ -465,51 +536,6 @@ func TestInstallCommandJSON(t *testing.T) {
 	}
 }
 
-func TestInstallMigratesLegacyCredentials(t *testing.T) {
-	f := newFakeSystem(t)
-	old := f.path(legacyCredsDir)
-	os.MkdirAll(old, 0o700)
-	os.WriteFile(filepath.Join(old, "cloudflare-token"), []byte("tok"), 0o600)
-	os.WriteFile(filepath.Join(old, ".cloudflare-token.tmp-1"), []byte("partial"), 0o600)
-	out, err := f.installer().Install(context.Background(), installOpts{NoStart: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := actionFor(out, "credentials-migrate", "")
-	if a == nil || !a.Changed || !strings.Contains(a.Detail, "moved 1") {
-		t.Fatalf("%+v", a)
-	}
-	p := f.path(filepath.Join(installCredsDir, "cloudflare-token"))
-	if b, _ := os.ReadFile(p); string(b) != "tok" {
-		t.Fatalf("not migrated: %q", b)
-	}
-	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 || f.owners[p] != [2]int{f.users[ServiceUser], f.groups[ServiceUser]} {
-		t.Fatalf("mode %v owner %v", fi.Mode(), f.owners[p])
-	}
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Fatal("old directory not removed")
-	}
-	// re-run: nothing to migrate
-	out, err = f.installer().Install(context.Background(), installOpts{NoStart: true})
-	if err != nil || actionFor(out, "credentials-migrate", "").Changed {
-		t.Fatalf("%+v %v", out, err)
-	}
-
-	// A name present in both places: the new copy wins, the old one stays.
-	os.MkdirAll(old, 0o700)
-	os.WriteFile(filepath.Join(old, "cloudflare-token"), []byte("older"), 0o600)
-	out, err = f.installer().Install(context.Background(), installOpts{NoStart: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a := actionFor(out, "credentials-migrate", ""); !strings.Contains(a.Detail, "left in place") {
-		t.Fatalf("%+v", a)
-	}
-	if b, _ := os.ReadFile(p); string(b) != "tok" {
-		t.Fatalf("new copy overwritten: %q", b)
-	}
-}
-
 // A member of group hearthctl (who can write /etc/hearthctl) or the daemon
 // user (who owns /var/lib/hearthctl) plants links; a root-run install must
 // refuse instead of chmod/chown-ing or reading through them.
@@ -541,12 +567,13 @@ func TestInstallRefusesPlantedLinks(t *testing.T) {
 		"credential file symlink": func(f *fakeSystem) {
 			os.Symlink(victim, f.path(filepath.Join(installCredsDir, "cloudflare-token")))
 		},
-		"legacy credentials symlink": func(f *fakeSystem) {
-			os.Symlink(victimDir, f.path(legacyCredsDir))
+		"data key symlink": func(f *fakeSystem) {
+			os.Remove(f.path(installPlainKey))
+			os.Symlink(victim, f.path(installPlainKey))
 		},
-		"legacy credential file symlink": func(f *fakeSystem) {
-			os.MkdirAll(f.path(legacyCredsDir), 0o700)
-			os.Symlink(victim, f.path(filepath.Join(legacyCredsDir, "cloudflare-token")))
+		"credstore symlink": func(f *fakeSystem) {
+			os.RemoveAll(f.path(installCredstoreDir))
+			os.Symlink(victimDir, f.path(installCredstoreDir))
 		},
 		"update dir symlink": func(f *fakeSystem) {
 			os.RemoveAll(f.path(installUpdateDir))
@@ -614,26 +641,5 @@ func TestUninstallPurgeDoesNotFollowSymlinks(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
 		t.Fatal("purge followed a symlink")
-	}
-}
-
-func TestDaemonAdoptsLegacyCredentials(t *testing.T) {
-	t.Setenv("CREDENTIALS_DIRECTORY", "")
-	legacy := filepath.Join(t.TempDir(), "credentials")
-	os.MkdirAll(legacy, 0o700)
-	os.WriteFile(filepath.Join(legacy, "cloudflare-token"), []byte("old\n"), 0o600)
-	os.WriteFile(filepath.Join(legacy, "kept"), []byte("legacy"), 0o600)
-	os.Symlink("/etc/passwd", filepath.Join(legacy, "evil"))
-	st := secrets.NewFileStore(filepath.Join(t.TempDir(), "creds"))
-	st.Put("kept", []byte("new"))
-	adoptLegacyCredentials(legacy, st, slog.New(slog.DiscardHandler))
-	if b, err := st.Get("cloudflare-token"); err != nil || string(b) != "old" {
-		t.Fatalf("%q %v", b, err)
-	}
-	if b, _ := st.Get("kept"); string(b) != "new" {
-		t.Fatal("overwrote a newer secret")
-	}
-	if _, err := st.Get("evil"); !errors.Is(err, secrets.ErrNotFound) {
-		t.Fatalf("followed a symlink: %v", err)
 	}
 }

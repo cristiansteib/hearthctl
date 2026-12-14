@@ -18,6 +18,7 @@ import (
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/ddns"
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/selfupdate"
 	"github.com/cristiansteib/hearthctl/internal/resources"
+	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
 
 type result struct {
@@ -418,7 +419,7 @@ func TestAuthCloudflareFlow(t *testing.T) {
 	if r.code != 2 {
 		t.Fatalf("bad token: %+v", r)
 	}
-	if _, err := os.Stat(filepath.Join(secretsDir, "cloudflare-token")); err == nil {
+	if _, err := os.Stat(filepath.Join(secretsDir, "cloudflare-token.enc")); err == nil {
 		t.Fatal("invalid token was stored")
 	}
 	r = exec(t, "good-token\n", "auth", "cloudflare", "--token-stdin", "--json")
@@ -429,14 +430,18 @@ func TestAuthCloudflareFlow(t *testing.T) {
 	}
 	// The directory, then the new file before it is renamed into place.
 	if len(*chowned) != 2 || (*chowned)[0] != secretsDir+" 4242:4343" ||
-		!strings.Contains((*chowned)[1], "/.cloudflare-token.tmp-") || !strings.HasSuffix((*chowned)[1], " 4242:4343") {
+		!strings.Contains((*chowned)[1], "/.cloudflare-token.enc.tmp-") || !strings.HasSuffix((*chowned)[1], " 4242:4343") {
 		t.Fatalf("chown to service user: %v", *chowned)
 	}
 	if strings.Contains(r.out, "good-token") || strings.Contains(r.err, "good-token") {
 		t.Fatal("token leaked in output")
 	}
-	b, err := os.ReadFile(filepath.Join(secretsDir, "cloudflare-token"))
-	if err != nil || strings.TrimSpace(string(b)) != "good-token" {
+	// Encrypted at rest: the file never holds the token; the store decrypts it.
+	if b, err := os.ReadFile(filepath.Join(secretsDir, "cloudflare-token.enc")); err != nil || strings.Contains(string(b), "good-token") {
+		t.Fatalf("stored file: %q %v", b, err)
+	}
+	b, err := (&cliEnv{}).store().Get(secrets.CloudflareToken)
+	if err != nil || string(b) != "good-token" {
 		t.Fatalf("stored secret: %q %v", b, err)
 	}
 

@@ -105,7 +105,7 @@ func (e *cliEnv) credentials(ctx context.Context) (*credBackend, error) {
 // mode), symlink-safe. As root, the directory and every file written are
 // fchowned to the service user (when it exists) so the daemon can read them.
 func (e *cliEnv) fileCredentials() *credBackend {
-	st := secrets.NewFileStore(e.paths().Secrets)
+	st := e.encryptedStore()
 	if geteuid() == 0 {
 		if uid, gid, ok := serviceIDs(); ok {
 			st = st.WithFix(func(f *os.File) error { return chownFile(f, uid, gid) })

@@ -30,6 +30,65 @@ json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 health_version() { curl -s --unix-socket "$SOCK" http://x/v1/health | json 'd["version"]'; }
 cf_record() { curl -s "$FW/_ctl/cf/records" | json "[r['content'] for r in d if r['name']=='home.example.com' and r['type']=='A'][0]"; }
 daemon_pid() { systemctl show -p MainPID --value hearthctl; }
+TOKEN=e2e-token
+# no_token_on_disk: `strings` finds the token in no file under the config and state trees.
+no_token_on_disk() {
+	local hits
+	hits=$(find /etc/hearthctl /var/lib/hearthctl /var/lib/hearthctl-update -type f -print0 2>/dev/null | xargs -0 -r strings -a -n 4 | grep -c "$TOKEN" || true)
+	[ "$hits" = 0 ] && ok "strings: token found in no file under /etc/hearthctl, /var/lib/hearthctl*" || fail "token readable on disk ($hits hits)"
+}
+# jsonc_get <file> <python expr on d>: parse a JSONC file (comments stripped) and print the expression.
+jsonc_get() {
+	python3 - "$1" "$2" <<'PY'
+import json, re, sys
+s = open(sys.argv[1]).read()
+s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+s = "\n".join(re.sub(r'^\s*//.*$', '', l) for l in s.splitlines())
+d = json.loads(s)
+print(eval(sys.argv[2]))
+PY
+}
+# state_files_jsonc <files...>: each is *.jsonc, starts with a // comment and parses after stripping comments.
+state_files_jsonc() {
+	local old f
+	old=$(find /var/lib/hearthctl /var/lib/hearthctl-update \( -name '*.json' -o -name 'bad-versions' \) -print | tr '\n' ' ')
+	[ -z "$old" ] && ok "no old-format state files (*.json, bad-versions)" || fail "old-format state files: $old"
+	for f in "$@"; do
+		case "$f" in *.jsonc) ;; *) fail "$f is not .jsonc" ;; esac
+		head -c 3 "$f" | grep -x '// ' >/dev/null || fail "$f lacks the leading // comment"
+		jsonc_get "$f" 'type(d).__name__' >/dev/null || fail "$f does not parse"
+	done
+	ok "state files are JSONC with a header comment: $*"
+}
+write_config() { # [auto-update] alice edits the group-writable config directly (sources -> fakeworld IP echo).
+	as_alice "cat > /etc/hearthctl/config.yaml" <<EOF
+apiVersion: hearthctl/v1
+daemon:
+  logLevel: debug
+controllers:
+  selfupdate:
+    enabled: true
+    spec:
+      interval: 24h
+      auto: ${1:-true}
+  ddns:
+    enabled: true
+    spec:
+      interval: 1m
+      ipv4: true
+      ipv6: false
+      records:
+        - zone: example.com
+          name: home.example.com
+          type: A
+      sources:
+        ipv4: [$FW/ip/a, $FW/ip/b, $FW/ip/c]
+        quorum: 2
+EOF
+}
+data_key_detail() { json '[a["detail"] for a in d["actions"] if a["step"]=="data-key"][0]'; }
+update_succeeded() { ! systemctl is-active -q hearthctl-update.service && [ "$(jsonc_get /var/lib/hearthctl-update/result.jsonc 'd["success"]')" = True ]; }
+enc_kid() { python3 -c 'import json;print(json.load(open("/var/lib/hearthctl/credentials/cloudflare-token.enc"))["kid"])'; }
 
 log "fake external world"
 systemd-run --quiet --unit fakeworld /e2e/fakeworld -addr 127.0.0.1:8099 -releases /e2e/releases -publish v1.0.0
@@ -61,6 +120,13 @@ id -nG alice | grep -w hearthctl >/dev/null && ok "alice added to group hearthct
 [ "$(stat -c '%U:%G %a' /var/lib/hearthctl/credentials)" = "hearthctl:hearthctl 700" ] && ok "credentials dir private to daemon (/var/lib/hearthctl/credentials)" || fail "credentials perms: $(stat -c '%U:%G %a' /var/lib/hearthctl/credentials 2>&1)"
 [ "$(stat -c '%a' $SOCK)" = 660 ] && ok "socket 0660" || fail "socket perms"
 i_out=$(hearthctl install --admin alice --json) && ok "install is idempotent" || fail "re-install failed"
+echo "$i_out" | data_key_detail | grep -E '^sealed with systemd-creds \((tpm2|host)\)$' >/dev/null && ok "data-key step: $(echo "$i_out" | data_key_detail)" || fail "data-key step: $i_out"
+[ "$(stat -c '%U:%G %a' /etc/hearthctl/credstore.encrypted)" = "root:root 700" ] && ok "credstore.encrypted root:root 0700" || fail "credstore perms: $(stat -c '%U:%G %a' /etc/hearthctl/credstore.encrypted 2>&1)"
+[ "$(stat -c '%U:%G %a' /etc/hearthctl/credstore.encrypted/hearthctl-data-key)" = "root:root 600" ] && ok "sealed data key root:root 0600" || fail "sealed key perms"
+test -e /etc/hearthctl/data.key && fail "plain key file next to the sealed key" || ok "no plain data.key"
+grep -x 'LoadCredentialEncrypted=hearthctl-data-key:/etc/hearthctl/credstore.encrypted/hearthctl-data-key' /etc/systemd/system/hearthctl.service.d/data-key.conf >/dev/null && ok "drop-in: LoadCredentialEncrypted" || fail "drop-in: $(cat /etc/systemd/system/hearthctl.service.d/data-key.conf 2>&1)"
+test -s /run/credentials/hearthctl.service/hearthctl-data-key && ok "daemon gets the key in \$CREDENTIALS_DIRECTORY (tmpfs)" || fail "no credential for the daemon"
+systemctl show -p Paths hearthctl-update.path | grep -F '/var/lib/hearthctl/update/request.jsonc' >/dev/null && ok "update path unit watches request.jsonc" || fail "path unit: $(systemctl show -p Paths hearthctl-update.path)"
 echo "$i_out" | json '[a["detail"] for a in d["actions"] if a["step"]=="agent-skill" and a["target"]=="alice"][0]' | grep '^skipped: no ~/.claude' >/dev/null && ok "agent-skill step skipped for alice (no ~/.claude)" || fail "agent-skill step: $i_out"
 as_alice "mkdir -p ~/.claude"
 i_out=$(hearthctl install --admin alice --json) || fail "install with ~/.claude"
@@ -80,35 +146,15 @@ as_alice "hearthctl status --json" >/dev/null && ok "status as alice" || fail "s
 rc=0; as_alice "hearthctl self-update" >/dev/null 2>&1 || rc=$?
 [ "$rc" = 5 ] && ok "self-update without root -> exit 5 (permission_denied)" || fail "self-update as alice exited $rc"
 as_alice "ls /var/lib/hearthctl/credentials" >/dev/null 2>&1 && fail "alice can read credentials dir" || ok "alice cannot read credentials dir"
-as_alice "printf e2e-token | hearthctl auth cloudflare --token-stdin --json" | json 'd["via"]' | grep -x daemon >/dev/null && ok "token stored via daemon (verified against fake CF)" || fail "auth via daemon"
-[ "$(stat -c '%U %a' /var/lib/hearthctl/credentials/cloudflare-token)" = "hearthctl 600" ] && ok "token file hearthctl 0600" || fail "token file perms"
+as_alice "ls /etc/hearthctl/credstore.encrypted" >/dev/null 2>&1 && fail "alice can read the credstore" || ok "alice cannot read the credstore"
+as_alice "printf $TOKEN | hearthctl auth cloudflare --token-stdin --json" | json 'd["via"]' | grep -x daemon >/dev/null && ok "token stored via daemon (verified against fake CF)" || fail "auth via daemon"
+[ "$(ls /var/lib/hearthctl/credentials)" = cloudflare-token.enc ] && ok "token file is cloudflare-token.enc" || fail "credentials dir: $(ls -a /var/lib/hearthctl/credentials)"
+[ "$(stat -c '%U %a' /var/lib/hearthctl/credentials/cloudflare-token.enc)" = "hearthctl 600" ] && ok "token file hearthctl 0600" || fail "token file perms"
+grep -c "$TOKEN" /var/lib/hearthctl/credentials/cloudflare-token.enc >/dev/null && fail "token in plaintext" || ok "cloudflare-token.enc does not contain the token"
+python3 -c 'import json;d=json.load(open("/var/lib/hearthctl/credentials/cloudflare-token.enc"));assert d["v"]==1 and d["alg"]=="AES-256-GCM"' && ok "  envelope v1 AES-256-GCM" || fail "envelope format"
 as_alice "printf bad | hearthctl auth cloudflare --token-stdin --json" >/dev/null 2>&1 && fail "invalid token accepted" || ok "invalid token refused"
 
-# alice edits the group-writable config directly (sources -> fakeworld IP echo).
-as_alice "cat > /etc/hearthctl/config.yaml" <<EOF
-apiVersion: hearthctl/v1
-daemon:
-  logLevel: debug
-controllers:
-  selfupdate:
-    enabled: true
-    spec:
-      interval: 24h
-      auto: true
-  ddns:
-    enabled: true
-    spec:
-      interval: 1m
-      ipv4: true
-      ipv6: false
-      records:
-        - zone: example.com
-          name: home.example.com
-          type: A
-      sources:
-        ipv4: [$FW/ip/a, $FW/ip/b, $FW/ip/c]
-        quorum: 2
-EOF
+write_config
 ok "alice edited config without sudo"
 
 log "ddns reconcile"
@@ -130,6 +176,27 @@ hearthctl describe ctl ddns --json | grep NonPublicIP >/dev/null && ok "NonPubli
 curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
 writes=$(curl -s "$FW/_ctl/cf/writes" | json 'len(d)')
 [ "$writes" = 2 ] && ok "exactly 2 Cloudflare writes so far (no churn)" || fail "unexpected CF writes: $writes"
+
+log "storage: encrypted secrets, JSONC state, key rotation"
+HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json | json 'd["providers"][0]["verified"]' | grep -x True >/dev/null && ok "root auth status unseals the key (systemd-creds) and verifies the token" || fail "root auth status: $(HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json 2>&1)"
+no_token_on_disk
+state_files_jsonc /var/lib/hearthctl/status.jsonc /var/lib/hearthctl/ddns/cache.jsonc
+kid_before=$(enc_kid)
+rk=$(hearthctl auth rotate-key --json 2>&1) || fail "rotate-key: $rk"
+echo "$rk" | json 'd["rotated"]==1 and d["restarted"] and d["keyStorage"].startswith("sealed with systemd-creds")' | grep -x True >/dev/null && ok "auth rotate-key: 1 secret re-encrypted, daemon restarted ($(echo "$rk" | json 'd["keyStorage"]'))" || fail "rotate-key output: $rk"
+kid_after=$(enc_kid)
+[ "$kid_before" != "$kid_after" ] && [ "$kid_after" = "$(echo "$rk" | json 'd["keyId"]')" ] && ok "  token re-encrypted under the new key ($kid_before -> $kid_after)" || fail "kid: $kid_before -> $kid_after"
+left=$(find /etc/hearthctl /var/lib/hearthctl/credentials \( -name '*.next' -o -name '.*.tmp-*' \) -print)
+[ -z "$left" ] && ok "  no rotation leftovers" || fail "rotation leftovers: $left"
+wait_for 20 "daemon back after rotation" systemctl is-active hearthctl
+wait_for 20 "socket back after rotation" test -S "$SOCK"
+curl -fs -X POST -d 1.2.3.4 "$FW/_ctl/ip" >/dev/null
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
+[ "$(cf_record)" = 1.2.3.4 ] && ok "ddns still works after rotate-key (5.6.7.8 -> 1.2.3.4)" || fail "record is $(cf_record) after rotation"
+curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
+[ "$(cf_record)" = 5.6.7.8 ] && ok "  and back (1.2.3.4 -> 5.6.7.8)" || fail "record is $(cf_record)"
+no_token_on_disk
 
 log "resources (get / apply / delete)"
 as_alice "hearthctl reconcile rec/home.example.com --wait 30s" >/dev/null && ok "reconcile rec/home.example.com (owner ddns) back in sync" || fail "reconcile rec"
@@ -160,7 +227,8 @@ as_alice "hearthctl self-update --check --json" | json 'd["updateAvailable"]' | 
 as_alice "hearthctl reconcile ctl/selfupdate --wait 30s" >/dev/null || true
 wait_for 120 "auto-updated to v1.0.1 via request -> path unit -> root updater" bash -c "[ \"\$(curl -s --unix-socket $SOCK http://x/v1/health | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"version\"])')\" = v1.0.1 ]"
 [ "$(hearthctl version --json | json 'd["version"]')" = v1.0.1 ] && ok "/usr/local/bin/hearthctl is v1.0.1" || fail "binary not replaced"
-wait_for 90 "updater finished its stability window (result: success)" bash -c "! systemctl is-active -q hearthctl-update.service && python3 -c 'import json;assert json.load(open(\"/var/lib/hearthctl-update/result.json\"))[\"success\"]'"
+wait_for 90 "updater finished its stability window (result.jsonc: success)" update_succeeded
+test -e /var/lib/hearthctl/update/request.jsonc && fail "request.jsonc not consumed" || ok "request.jsonc consumed by the root updater"
 test -f /var/lib/hearthctl-update/private/hearthctl.prev && ok "previous binary kept for rollback" || fail "no .prev"
 as_alice "hearthctl reconcile ctl/selfupdate --wait 30s" >/dev/null || true
 nm=$(curl -s "$FW/_ctl/gh/stats" | json 'd["notModified"]')
@@ -180,7 +248,9 @@ curl -fs -X POST "$FW/_ctl/gh/publish?tag=v1.0.4" >/dev/null
 sudo_out=$(HEARTHCTL_UPDATE_API_BASE=$FW/gh HEARTHCTL_RELEASE_BASE=$FW/releases/download HEARTHCTL_UPDATE_STABILITY=5s hearthctl self-update --version v1.0.4 --yes --json 2>&1) && fail "crashing v1.0.4 reported success" || ok "v1.0.4 (signed, but daemon crashes) failed the health gate"
 wait_for 60 "rolled back: daemon healthy on v1.0.1 again" bash -c "[ \"\$(curl -s --unix-socket $SOCK http://x/v1/health | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"version\"])')\" = v1.0.1 ]"
 [ "$(hearthctl version --json | json 'd["version"]')" = v1.0.1 ] && ok "/usr/local/bin/hearthctl restored to v1.0.1" || fail "binary not restored"
-grep -x v1.0.4 /var/lib/hearthctl-update/bad-versions >/dev/null && ok "v1.0.4 recorded in bad-versions (auto-update will skip it)" || fail "bad-versions: $(cat /var/lib/hearthctl-update/bad-versions 2>&1)"
+[ "$(jsonc_get /var/lib/hearthctl-update/bad-versions.jsonc '[e["version"] for e in d]==["v1.0.4"] and bool(d[0]["reason"]) and bool(d[0]["at"])')" = True ] && ok "v1.0.4 recorded in bad-versions.jsonc with reason and time (auto-update will skip it)" || fail "bad-versions: $(cat /var/lib/hearthctl-update/bad-versions.jsonc 2>&1)"
+state_files_jsonc /var/lib/hearthctl/status.jsonc /var/lib/hearthctl/ddns/cache.jsonc /var/lib/hearthctl/selfupdate/state.jsonc /var/lib/hearthctl-update/result.jsonc /var/lib/hearthctl-update/bad-versions.jsonc
+no_token_on_disk
 
 log "MCP feature server over stdio (alice)"
 mcp_out=$(printf '%s\n' \
@@ -203,6 +273,47 @@ log "uninstall"
 u_out=$(hearthctl uninstall --purge --json 2>&1) && ok "uninstall --purge" || fail "uninstall: $u_out"
 systemctl is-active -q hearthctl && fail "service still active" || ok "service gone"
 test -e /usr/local/bin/hearthctl && fail "binary still present" || ok "binary removed"
+
+log "install without systemd-creds (key file fallback)"
+mv /usr/bin/systemd-creds /usr/bin/systemd-creds.hidden
+rel=$(mktemp -d)
+tar -xzf /e2e/releases/v1.0.1/hearthctl_1.0.1_linux_amd64.tar.gz -C "$rel"
+# --no-start + auto-update off: the fake GitHub still offers the crashing v1.0.4,
+# which must not restart the daemon in the middle of this section.
+i_out=$("$rel/hearthctl" install --admin alice --no-start --json 2>&1) && ok "install with systemd-creds missing" || fail "install: $i_out"
+write_config false
+systemctl enable -q hearthctl-update-recover.service && systemctl enable -q --now hearthctl.service hearthctl-update.path
+[ "$(echo "$i_out" | data_key_detail)" = "key file (systemd-creds unavailable)" ] && ok "data-key step: key file (systemd-creds unavailable)" || fail "data-key step: $i_out"
+[ "$(stat -c '%U:%G %a' /etc/hearthctl/data.key)" = "hearthctl:hearthctl 400" ] && ok "/etc/hearthctl/data.key hearthctl:hearthctl 0400" || fail "data.key perms: $(stat -c '%U:%G %a' /etc/hearthctl/data.key 2>&1)"
+test -e /etc/hearthctl/credstore.encrypted/hearthctl-data-key && fail "sealed key without systemd-creds" || ok "no sealed key"
+grep -x 'LoadCredential=hearthctl-data-key:/etc/hearthctl/data.key' /etc/systemd/system/hearthctl.service.d/data-key.conf >/dev/null && ok "drop-in: LoadCredential (key file)" || fail "drop-in: $(cat /etc/systemd/system/hearthctl.service.d/data-key.conf 2>&1)"
+as_alice "cat /etc/hearthctl/data.key" >/dev/null 2>&1 && fail "alice can read data.key" || ok "alice cannot read data.key"
+wait_for 20 "hearthctl.service active (key file)" systemctl is-active hearthctl
+wait_for 20 "socket up (key file)" test -S "$SOCK"
+as_alice "printf $TOKEN | hearthctl auth cloudflare --token-stdin --json" | json 'd["via"]' | grep -x daemon >/dev/null && ok "token stored via daemon (key file)" || fail "auth via daemon (key file)"
+curl -fs -X POST -d 1.2.3.4 "$FW/_ctl/ip" >/dev/null
+wait_for 30 "ddns works with the key file (5.6.7.8 -> 1.2.3.4)" bash -c "[ \"\$(curl -s $FW/_ctl/cf/records | python3 -c 'import json,sys;print([r[\"content\"] for r in json.load(sys.stdin) if r[\"name\"]==\"home.example.com\"][0])')\" = 1.2.3.4 ]"
+HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json | json 'd["providers"][0]["verified"]' | grep -x True >/dev/null && ok "root auth status reads the key file" || fail "root auth status (key file): $(HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json 2>&1)"
+rk=$("$rel/hearthctl" auth rotate-key --json 2>&1) || fail "rotate-key (key file): $rk"
+[ "$(echo "$rk" | json 'd["keyStorage"]')" = "key file (systemd-creds unavailable)" ] && ok "rotate-key keeps the key file" || fail "rotate-key: $rk"
+wait_for 20 "daemon back after rotation (key file)" systemctl is-active hearthctl
+wait_for 20 "socket back (key file)" test -S "$SOCK"
+curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
+as_alice "hearthctl reconcile ctl/ddns --wait 30s" >/dev/null || true
+[ "$(cf_record)" = 5.6.7.8 ] && ok "ddns still works after rotate-key (key file)" || fail "record is $(cf_record)"
+no_token_on_disk
+mv /usr/bin/systemd-creds.hidden /usr/bin/systemd-creds
+i_out=$(hearthctl install --admin alice --json 2>&1) || fail "re-install with systemd-creds: $i_out"
+echo "$i_out" | data_key_detail | grep -E '^sealed with systemd-creds \((tpm2|host)\); replaced the key file$' >/dev/null && ok "re-install seals the existing key once systemd-creds is back" || fail "data-key: $i_out"
+test -e /etc/hearthctl/data.key && fail "data.key kept after sealing" || ok "  data.key removed"
+wait_for 20 "socket back after sealing" test -S "$SOCK"
+as_alice "hearthctl status --wait-ready 30s" >/dev/null && ok "  daemon reads the same key, now sealed (Ready)" || fail "not ready after sealing: $(hearthctl describe ctl ddns 2>&1 | tail -5)"
+u_out=$(hearthctl uninstall --json 2>&1) && ok "plain uninstall" || fail "uninstall: $u_out"
+test -e /etc/hearthctl/credstore.encrypted/hearthctl-data-key && test -e /var/lib/hearthctl/credentials/cloudflare-token.enc && ok "  kept the data key and the encrypted token" || fail "uninstall removed the key or secrets"
+test -e /etc/systemd/system/hearthctl.service.d/data-key.conf && fail "drop-in left behind" || ok "  data-key drop-in removed"
+u_out=$("$rel/hearthctl" uninstall --purge --json 2>&1) && ok "uninstall --purge" || fail "uninstall --purge: $u_out"
+test -e /etc/hearthctl && fail "/etc/hearthctl (credstore, key) left after --purge" || ok "  credstore and key removed by --purge"
+rm -rf "$rel"
 
 log "install with mise (alice, no sudo) + system setup"
 if [ -x /e2e/mise ]; then

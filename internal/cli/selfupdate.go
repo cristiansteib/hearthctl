@@ -75,7 +75,7 @@ at boot by hearthctl-update-recover.service).`,
 	fl.BoolVar(&f.check, "check", false, "only report current/latest versions (no root needed)")
 	fl.StringVar(&f.version, "version", "", "install this release tag (vX.Y.Z) instead of the latest")
 	fl.BoolVar(&f.allowDowngrade, "allow-downgrade", false, "allow installing an older version")
-	fl.BoolVar(&f.force, "force", false, "reinstall the same version, replace a dev build, ignore bad-versions, or run from a non-standard binary path")
+	fl.BoolVar(&f.force, "force", false, "reinstall the same version, replace a dev build, ignore bad-versions.jsonc, or run from a non-standard binary path")
 	fl.BoolVar(&f.fromRequest, "from-request", false, "take the target from the daemon's update request file and delete it when done (used by hearthctl-update.service)")
 	fl.BoolVar(&f.recover, "recover", false, "if an update was interrupted (power loss, killed), restore the previous binary and mark the target bad (used by hearthctl-update-recover.service)")
 	return annotate(cmd, "optional", true, "SelfUpdateOutput")
@@ -230,7 +230,7 @@ func (e *cliEnv) selfUpdate(ctx context.Context, f selfUpdateFlags) error {
 		}
 		target = req.Version
 		if results.IsBad(target) && !f.force {
-			out.Target, out.Message = target, target+" is listed in bad-versions; skipped"
+			out.Target, out.Message = target, target+" is listed in bad-versions.jsonc; skipped"
 			return e.p().emit(out, human)
 		}
 	}

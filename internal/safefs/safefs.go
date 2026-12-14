@@ -17,7 +17,6 @@ package safefs
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +27,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 )
 
 // ErrUnsafe marks a symlink, a file of an unexpected type, owner or link
@@ -352,14 +353,66 @@ func (d *Dir) WriteFile(name string, data []byte, perm fs.FileMode, fix func(*os
 	return nil
 }
 
-// WriteJSON atomically replaces name with v as indented JSON plus a newline,
-// the format of hearthctl's state files (see WriteFile).
-func (d *Dir) WriteJSON(name string, v any, perm fs.FileMode) error {
-	b, err := json.MarshalIndent(v, "", "  ")
+// WriteFileExclusive atomically creates name with data, like WriteFile, but
+// never replaces an existing entry: the finished temp file is hard-linked to
+// name (linkat fails if it exists) and then unlinked. An existing name
+// returns an error matching fs.ErrExist and leaves it untouched.
+func (d *Dir) WriteFileExclusive(name string, data []byte, perm fs.FileMode, fix func(*os.File) error) error {
+	if err := checkName(name); err != nil {
+		return err
+	}
+	f, tmp, err := d.CreateTemp(name, 0o600)
 	if err != nil {
 		return err
 	}
-	return d.WriteFile(name, append(b, '\n'), perm, nil)
+	defer func() { _ = d.Remove(tmp) }()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(perm)
+	}
+	if err == nil && fix != nil {
+		err = fix(f)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	err = d.fd(func(fd int) error { return unix.Linkat(fd, tmp, fd, name, 0) })
+	if err != nil {
+		return &os.LinkError{Op: "link", Old: d.path(tmp), New: d.path(name), Err: err}
+	}
+	if err := d.Remove(tmp); err != nil {
+		return err
+	}
+	return d.Sync()
+}
+
+// WriteJSONC atomically replaces name with v as JSONC (jsonc.Marshal: header
+// comment lines, then indented JSON), the format of hearthctl's state files
+// (see WriteFile).
+func (d *Dir) WriteJSONC(name string, v any, header string, perm fs.FileMode) error {
+	b, err := jsonc.Marshal(v, header)
+	if err != nil {
+		return err
+	}
+	return d.WriteFile(name, b, perm, nil)
+}
+
+// ReadJSONC reads name (ReadFile with limit) and decodes it as JSONC.
+func (d *Dir) ReadJSONC(name string, limit int64, v any) error {
+	b, err := d.ReadFile(name, limit)
+	if err != nil {
+		return err
+	}
+	if err := jsonc.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("%s: %w", d.path(name), err)
+	}
+	return nil
 }
 
 // WriteFileAtomic is Dir.WriteFile on filepath.Dir(path), opened like OpenDir

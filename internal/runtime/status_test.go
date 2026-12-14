@@ -19,7 +19,7 @@ type volatileDetails struct {
 func (v volatileDetails) StableDetails() any { v.At = time.Time{}; return v }
 
 func TestStatusBookSkipsVolatileWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "status.json")
+	path := filepath.Join(t.TempDir(), "status.jsonc")
 	b := newStatusBook(path, slog.New(slog.DiscardHandler))
 	c := b.core("x", "test")
 	c.setRuntime(true, true, false)
@@ -42,10 +42,10 @@ func TestStatusBookSkipsVolatileWrites(t *testing.T) {
 		t.Fatal("first flush did not write")
 	}
 	if step(1, false) {
-		t.Fatal("only timestamps changed, but status.json was rewritten")
+		t.Fatal("only timestamps changed, but status.jsonc was rewritten")
 	}
 	if !step(2, false) {
-		t.Fatal("details changed, but status.json was not rewritten")
+		t.Fatal("details changed, but status.jsonc was not rewritten")
 	}
 	if !step(2, true) {
 		t.Fatal("final flush must write changed timestamps")

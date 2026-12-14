@@ -161,7 +161,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		log:        opts.Log,
 		tun:        defaultTunables(),
 		regs:       Registered(),
-		book:       newStatusBook(filepath.Join(opts.Paths.State, "status.json"), opts.Log),
+		book:       newStatusBook(filepath.Join(opts.Paths.State, "status.jsonc"), opts.Log),
 		notify:     systemd.Notify,
 		wdInterval: systemd.WatchdogInterval,
 		cfg:        config.Default(),

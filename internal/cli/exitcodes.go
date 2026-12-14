@@ -112,8 +112,10 @@ func normalize(err error) error {
 		return newErr(api.CodePermissionDenied, unsafeHint, "%v", err)
 	case errors.Is(err, fs.ErrPermission):
 		return newErr(api.CodePermissionDenied, sudoHint, "%v", err)
-	case errors.Is(err, secrets.ErrReadOnly):
-		return newErr(api.CodePermissionDenied, "this secret is provided by systemd LoadCredential=; change it there", "%v", err)
+	case errors.Is(err, secrets.ErrNoDataKey):
+		return newErr(api.CodeUnavailable, "sudo hearthctl install", "%v", err)
+	case errors.Is(err, secrets.ErrWrongKey), errors.Is(err, secrets.ErrCorrupt):
+		return newErr(api.CodeInternal, "store the credential again with `hearthctl auth cloudflare`", "%v", err)
 	case errors.Is(err, secrets.ErrNotFound):
 		return newErr(api.CodeNotFound, "run `hearthctl auth status`", "%v", err)
 	case errors.Is(err, runtime.ErrUnknownController):

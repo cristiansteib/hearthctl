@@ -19,7 +19,7 @@ import (
 // fakeDaemon is an api.Backend backed by a real FileStore, so the CLI is
 // exercised end to end over a real unix socket.
 type fakeDaemon struct {
-	store     *secrets.FileStore
+	store     *secrets.EncryptedStore
 	checkErr  string
 	checkedOK bool
 	zones     []cloudflare.Zone
@@ -71,7 +71,7 @@ func startFakeDaemon(t *testing.T, secretsDir string) *fakeDaemon {
 	}
 	sock := filepath.Join(dir, "h.sock")
 	t.Setenv("HEARTHCTL_SOCKET", sock)
-	d := &fakeDaemon{store: secrets.NewFileStore(secretsDir)}
+	d := &fakeDaemon{store: secrets.NewEncryptedStore(secretsDir, (&cliEnv{}).keyLoader())}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -109,8 +109,11 @@ func TestAuthThroughDaemon(t *testing.T) {
 	if r.code != 0 || !out.Stored || !out.Verified || out.Via != "daemon" || strings.Contains(r.out+r.err, "good-token") {
 		t.Fatalf("store: %+v %+v", r, out)
 	}
-	if b, err := os.ReadFile(filepath.Join(secretsDir, "cloudflare-token")); err != nil || string(b) != "good-token" {
-		t.Fatalf("daemon did not store the token: %q %v", b, err)
+	if b, err := os.ReadFile(filepath.Join(secretsDir, "cloudflare-token.enc")); err != nil || strings.Contains(string(b), "good-token") {
+		t.Fatalf("daemon did not store the token encrypted: %q %v", b, err)
+	}
+	if b, err := (&cliEnv{}).store().Get(secrets.CloudflareToken); err != nil || string(b) != "good-token" {
+		t.Fatalf("stored token: %q %v", b, err)
 	}
 
 	r = exec(t, "", "auth", "status", "--offline", "--json")
@@ -243,13 +246,13 @@ func TestCreateRecordZoneDiscoveryWithoutDaemon(t *testing.T) {
 	if e := r.errDoc(t); r.code != 3 || !strings.Contains(e.Hint, "hearthctl auth cloudflare") {
 		t.Fatalf("no token: %+v %+v", r, e)
 	}
-	if err := secrets.NewFileStore(secretsDir).Put(secrets.CloudflareToken, []byte("good-token\n")); err != nil {
+	if err := secrets.NewEncryptedStore(secretsDir, (&cliEnv{}).keyLoader()).Put(secrets.CloudflareToken, []byte("good-token\n")); err != nil {
 		t.Fatal(err)
 	}
 	if r = exec(t, "", "create", "rec", "Home.Lab.Example.com.", "--json"); r.code != 0 || recordZone(t, "home.lab.example.com") != "lab.example.com" {
 		t.Fatalf("root fallback: %+v", r)
 	}
-	if err := secrets.NewFileStore(secretsDir).Put(secrets.CloudflareToken, []byte("wrong")); err != nil {
+	if err := secrets.NewEncryptedStore(secretsDir, (&cliEnv{}).keyLoader()).Put(secrets.CloudflareToken, []byte("wrong")); err != nil {
 		t.Fatal(err)
 	}
 	if r = exec(t, "", "create", "rec", "other.example.com", "--json"); r.code != 5 {

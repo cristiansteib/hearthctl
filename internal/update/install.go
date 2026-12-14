@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
 	"github.com/cristiansteib/hearthctl/internal/testhooks"
 )
@@ -164,7 +165,7 @@ func step(s string, err error) error {
 	return &StepError{Step: s, Err: err}
 }
 
-// Results is the root-only state dir as a Dir (result.json, bad-versions).
+// Results is the root-only state dir as a Dir (result.jsonc, bad-versions.jsonc).
 func (in *Installer) Results() Dir {
 	in.defaults()
 	return Dir(in.StateDir)
@@ -192,9 +193,9 @@ func (in *Installer) openState() (*safefs.Dir, error) {
 }
 
 // Install installs release tag (from version `from`). It always writes
-// result.json when it gets past the lock and argument checks; on a failure
+// result.jsonc when it gets past the lock and argument checks; on a failure
 // after the binary was swapped it restores the previous binary and records
-// tag in bad-versions. Only one Install or Recover runs at a time: a second
+// tag in bad-versions.jsonc. Only one Install or Recover runs at a time: a second
 // caller fails fast with ErrBusy.
 func (in *Installer) Install(ctx context.Context, tag, from string) (res Result, err error) {
 	in.defaults()
@@ -282,7 +283,7 @@ func (in *Installer) Install(ctx context.Context, tag, from string) (res Result,
 	// 4. Sanity-run the new binary.
 	if bad, err := in.sanity(ctx, newPath, tag); err != nil {
 		if bad {
-			in.markBad(tag)
+			in.markBad(tag, "sanity check failed: "+err.Error())
 		}
 		return res, step("sanity", err)
 	}
@@ -323,7 +324,7 @@ func (in *Installer) Install(ctx context.Context, tag, from string) (res Result,
 		return res, nil
 	}
 	in.Log.Error("new version unhealthy, rolling back", "version", tag, "err", ferr)
-	in.markBad(tag)
+	in.markBad(tag, "unhealthy after the restart, rolled back: "+ferr.Error())
 	res.RolledBack = true
 	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer rcancel()
@@ -339,8 +340,8 @@ func (in *Installer) Install(ctx context.Context, tag, from string) (res Result,
 }
 
 // Recover finishes an interrupted update: when a pending marker exists it
-// restores the previous binary, records the target in bad-versions, writes
-// result.json and clears the marker. recovered is false when there was
+// restores the previous binary, records the target in bad-versions.jsonc, writes
+// result.jsonc and clears the marker. recovered is false when there was
 // nothing to do.
 func (in *Installer) Recover(ctx context.Context) (res Result, recovered bool, err error) {
 	in.defaults()
@@ -368,7 +369,7 @@ func (in *Installer) recoverLocked(ctx context.Context, priv *safefs.Dir, p Pend
 	// Only ban the version when the swap really happened, i.e. BinPath is not
 	// already the previous binary (a crash between writePending and rename).
 	if cur, rerr := os.ReadFile(in.BinPath); rerr != nil || sha256Hex(cur) != p.PreviousSHA256 {
-		in.markBad(p.Version)
+		in.markBad(p.Version, "update was interrupted after the binary swap; previous binary restored")
 	}
 	err := in.restore(priv, p.PreviousSHA256)
 	if err == nil {
@@ -389,7 +390,7 @@ func (in *Installer) recoverLocked(ctx context.Context, priv *safefs.Dir, p Pend
 	return res, err
 }
 
-// writeResult stamps res.FinishedAt and writes result.json (best effort).
+// writeResult stamps res.FinishedAt and writes result.jsonc (best effort).
 func (in *Installer) writeResult(res *Result) {
 	res.FinishedAt = in.Now().UTC()
 	if err := in.Results().WriteResult(*res); err != nil {
@@ -406,14 +407,14 @@ func (in *Installer) readPending(priv *safefs.Dir) (Pending, bool, error) {
 	if err != nil {
 		return p, false, err
 	}
-	if err := json.Unmarshal(b, &p); err != nil || p.PreviousSHA256 == "" {
+	if err := jsonc.Unmarshal(b, &p); err != nil || p.PreviousSHA256 == "" {
 		return p, false, fmt.Errorf("corrupt pending marker %s/%s (%v); inspect and remove it", priv.Name(), PendingFile, err)
 	}
 	return p, true, nil
 }
 
 func (in *Installer) writePending(priv *safefs.Dir, p Pending) error {
-	return priv.WriteJSON(PendingFile, p, 0o600)
+	return priv.WriteJSONC(PendingFile, p, PendingHeader, 0o600)
 }
 
 func (in *Installer) clearPending(priv *safefs.Dir) {
@@ -693,8 +694,8 @@ func (in *Installer) waitStable(ctx context.Context, tag string, first Health) e
 	return nil
 }
 
-func (in *Installer) markBad(tag string) {
-	if err := in.Results().AddBadVersion(tag); err != nil {
+func (in *Installer) markBad(tag, reason string) {
+	if err := in.Results().AddBadVersion(tag, reason, in.Now()); err != nil {
 		in.Log.Warn("cannot record bad version", "version", tag, "err", err)
 	}
 }

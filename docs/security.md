@@ -12,7 +12,7 @@ socket, and remote administration is over SSH.
 |---|---|
 | `hearthctl` user | runs the daemon; owns `/var/lib/hearthctl` (including `credentials/`) and `/run/hearthctl` |
 | members of group `hearthctl` | everything else: `status`, `controller ...`, `ddns ...`, `auth ...`, `config ...`, `ui`. They talk to the daemon over its socket and edit the config file |
-| root (`sudo`) | only `install`, `uninstall`, and `self-update` (and the update helper units that run it) |
+| root (`sudo`) | only `install`, `uninstall`, `self-update` (and the update helper units that run it) and `auth rotate-key` |
 
 Add yourself to the group (needs a new login, or `newgrp hearthctl`, to take effect):
 
@@ -38,11 +38,61 @@ Credentials are stored **through the daemon**, so group members never read or wr
 `/var/lib/hearthctl/credentials` (`hearthctl:hearthctl` 0700, inside the daemon's state
 directory, not in the group-writable `/etc/hearthctl`). If the daemon is down,
 `hearthctl auth ...` works as root only, and otherwise fails with `unavailable` and a
-hint. Older releases kept them in `/etc/hearthctl/credentials`; `sudo hearthctl
-install` moves them. The token is verified before
-it is stored, is least-privilege (Zone:Read and DNS:Edit), and is never printed or
-logged. Tokens are not kept in the config file. How to store one:
-[CLI reference](cli.md#storing-a-cloudflare-token).
+hint. The token is verified before it is stored, is least-privilege (Zone:Read and
+DNS:Edit), and is never printed or logged. Tokens are not kept in the config file. How
+to store one: [CLI reference](cli.md#storing-a-cloudflare-token).
+
+### Encryption at rest
+
+Every secret is a file `<name>.enc` (0600), encrypted with AES-256-GCM under a 32-byte
+**data key**: a random 96-bit nonce per write, and the secret's name bound into the
+authentication tag, so a file copied to another name, edited or truncated does not
+decrypt. The data key never sits next to the secrets:
+
+- **Sealed (default)**: when `systemd-creds` is available (systemd 250 or newer),
+  `install` seals the key with `systemd-creds encrypt --with-key=auto --tpm2-pcrs=` into
+  `/etc/hearthctl/credstore.encrypted/hearthctl-data-key` (`root:root` 0600 in a
+  `root:root` 0700 directory). It is bound to the TPM2 chip when the machine has one
+  (and the host key `/var/lib/systemd/credential.secret`), otherwise to the host key
+  only. The install step `data-key` says which: `sealed with systemd-creds (tpm2)` or
+  `(host)`.
+- **Fallback**: without `systemd-creds` (or when it fails), the key is a plain file
+  `/etc/hearthctl/data.key` (`hearthctl:hearthctl` 0400); the step says
+  `key file (systemd-creds unavailable)`. Re-running `install` once `systemd-creds`
+  works seals the same key and removes the file.
+
+systemd hands the key to the daemon at start (`LoadCredentialEncrypted=`, or
+`LoadCredential=` for the fallback, in the drop-in
+`/etc/systemd/system/hearthctl.service.d/data-key.conf`); the daemon reads it from
+`$CREDENTIALS_DIRECTORY`, a tmpfs only the service can see. Root commands that need a
+secret while the daemon is down unseal the key with `systemd-creds decrypt` through a
+pipe (or read the key file). The key is never logged, put in a command line, the
+environment or a temporary file, and is zeroed after use where Go allows it.
+
+What it protects against, honestly:
+
+| Key storage | A copy of the disk, SD card or backup ... |
+|---|---|
+| sealed, TPM2 | cannot decrypt the secrets: the key needs this machine's TPM |
+| sealed, host key | cannot decrypt the secrets unless it also contains `/var/lib/systemd/credential.secret` (a full-disk image does: then it is only obfuscation) |
+| key file | only someone who copied the secrets directory alone is stopped; a copy that includes `/etc/hearthctl` decrypts them |
+
+It does not protect against root, or anyone running code as the `hearthctl` user, on
+the live machine: the daemon must be able to use the token. Secrets never leave the
+daemon through the API either way.
+
+### Rotating the data key
+
+```sh
+sudo hearthctl auth rotate-key
+```
+
+It stops the daemon, writes a new key (sealed again when possible) as
+`<key>.next`, re-encrypts every secret into temporary files, renames them all into
+place, then commits the key and starts the daemon again. If it is interrupted, run it
+again: it finds secrets under either key and finishes. A secret under a key that no
+longer exists (for example after the host key or TPM was reset) cannot be recovered;
+store it again with `hearthctl auth cloudflare`.
 
 ## Safety properties
 
@@ -67,7 +117,7 @@ hearthctl updates itself from signed GitHub releases. The `selfupdate` controlle
 (on by default) checks once a day with a single conditional request to the GitHub
 API (an unchanged answer is a bodyless `304`). When a newer release exists and
 `auto: true`, the unprivileged daemon only writes
-`/var/lib/hearthctl/update/request.json`; the root-only `hearthctl-update.path` unit
+`/var/lib/hearthctl/update/request.jsonc`; the root-only `hearthctl-update.path` unit
 then runs `hearthctl self-update --from-request`, which reads that file without
 following links (at most 4 KiB). The daemon never downloads or installs anything
 itself, and the worst a compromised daemon or group member can do to updates is make
@@ -88,13 +138,14 @@ Every update:
    `NRestarts` unchanged), no config error, at least one running controller and at
    least one successful reconcile;
 6. on any failure restores the old binary and lists the version in
-   `/var/lib/hearthctl-update/bad-versions`, which auto-update skips (delete the line,
-   or run `sudo hearthctl self-update --force`, to retry).
+   `/var/lib/hearthctl-update/bad-versions.jsonc` (version, reason, time), which
+   auto-update skips (delete the entry, or run `sudo hearthctl self-update --force`,
+   to retry).
 
 If the machine loses power or the updater is killed mid-update, the pending marker
 survives and `hearthctl-update-recover.service` restores the previous binary at the
 next boot, before the daemon starts (by hand: `sudo hearthctl self-update --recover`).
-The outcome is written to `/var/lib/hearthctl-update/result.json`. Dev builds
+The outcome is written to `/var/lib/hearthctl-update/result.jsonc`. Dev builds
 (version not `vX.Y.Z`) are never auto-updated. Commands and config:
 [Operations](operations.md#updates).
 

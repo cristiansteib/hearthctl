@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/update"
@@ -123,8 +124,8 @@ func TestSelfUpdateRefusals(t *testing.T) {
 	}
 	ud := update.Dir(filepath.Join(dir, "update"))
 	ud.WriteRequest(update.Request{Version: "v1.2.0"})
-	ud.AddBadVersion("v1.2.0") // in the daemon-writable dir: ignored
-	results.AddBadVersion("v1.2.0")
+	ud.AddBadVersion("v1.2.0", "test", time.Time{}) // in the daemon-writable dir: ignored
+	results.AddBadVersion("v1.2.0", "test", time.Time{})
 	o = SelfUpdateOutput{}
 	r = execVersion(t, "v1.1.0", "self-update", "--from-request", "--json")
 	r.decode(t, &o)
@@ -164,7 +165,7 @@ func TestSelfUpdateHumanOutputHasNoPlaceholders(t *testing.T) {
 	// --from-request: the target comes from the request file.
 	ud := update.Dir(filepath.Join(dir, "update"))
 	ud.WriteRequest(update.Request{Version: "v1.2.0"})
-	results.AddBadVersion("v1.2.0")
+	results.AddBadVersion("v1.2.0", "test", time.Time{})
 	r = execVersion(t, "v1.1.0", "self-update", "--from-request")
 	if r.code != 0 || strings.Contains(r.out, "latest") || strings.Contains(r.out, ": -") || !strings.Contains(r.out, "target") || !strings.Contains(r.out, "bad-versions") {
 		t.Fatalf("--from-request: %+v", r)

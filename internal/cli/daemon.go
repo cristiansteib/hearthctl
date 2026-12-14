@@ -17,8 +17,6 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
-	"github.com/cristiansteib/hearthctl/internal/safefs"
-	"github.com/cristiansteib/hearthctl/internal/secrets"
 	"github.com/cristiansteib/hearthctl/internal/systemd"
 )
 
@@ -87,8 +85,10 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 	defer cancel()
 
 	store := e.store()
-	if paths.Secrets == config.DefaultSecretsDir {
-		adoptLegacyCredentials(legacyCredsDir, store, log)
+	if k, err := e.keyLoader().DataKey(); err != nil {
+		log.Warn("data key unavailable: stored secrets cannot be read or written", "err", err)
+	} else {
+		clear(k)
 	}
 	mgr := runtime.NewManager(runtime.ManagerOptions{
 		Paths: paths, Secrets: store, Log: log, DryRun: dry, Version: e.version,
@@ -161,39 +161,4 @@ func waitDaemonUp(ctx context.Context, mgr *runtime.Manager, socket string, max 
 		}
 	}
 	return false
-}
-
-// adoptLegacyCredentials copies secrets the daemon can still read from the
-// old location (/etc/hearthctl/credentials) into its store when the store
-// lacks them. It covers a self-update from an older release, which replaces
-// only the binary: `sudo hearthctl install` then moves the files for good and
-// removes the old directory. Runs as the daemon user; best effort.
-func adoptLegacyCredentials(legacy string, store secrets.Store, log *slog.Logger) {
-	d, err := safefs.OpenDir(legacy)
-	if err != nil {
-		return
-	}
-	defer d.Close()
-	names, err := d.Names()
-	if err != nil {
-		return
-	}
-	for _, n := range names {
-		if strings.HasPrefix(n, ".") {
-			continue
-		}
-		if _, err := store.Stat(n); !errors.Is(err, secrets.ErrNotFound) {
-			continue // present (or invalid name)
-		}
-		b, err := d.ReadFile(n, safefs.MaxSmallFile)
-		if err != nil {
-			log.Warn("cannot adopt legacy credential", "name", n, "err", err)
-			continue
-		}
-		if err := store.Put(n, b); err != nil {
-			log.Warn("cannot adopt legacy credential", "name", n, "err", err)
-			continue
-		}
-		log.Info("adopted credential from the old location; run `sudo hearthctl install` to finish the move", "name", n, "from", legacy)
-	}
 }

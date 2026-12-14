@@ -106,7 +106,7 @@ type EventStatus struct {
 type SecretStatus struct {
 	Provider string     `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Present  bool       `yaml:"present" json:"present"`
-	Source   string     `yaml:"source,omitempty" json:"source,omitempty"` // file | systemd-credential
+	Source   string     `yaml:"source,omitempty" json:"source,omitempty"` // file (an encrypted <name>.enc)
 	Modified *time.Time `yaml:"modified,omitempty" json:"modified,omitempty"`
 	// SetWith is the command that stores or rotates the value.
 	SetWith string `yaml:"setWith,omitempty" json:"setWith,omitempty"`

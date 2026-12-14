@@ -1,19 +1,23 @@
 package ddns
 
 import (
-	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
 )
 
-const cacheFile = "cache.json"
+const (
+	cacheFile   = "cache.jsonc"
+	cacheHeader = "hearthctl ddns zone cache: Cloudflare zone name -> zone ID.\n" +
+		"Written by the hearthctl daemon, which rewrites this file; safe to delete (it is rebuilt)."
+)
 
 // zoneCache maps zone name -> Cloudflare zone ID, persisted to
-// <StateDir>/cache.json. Loaded lazily (factories must not do I/O).
+// <StateDir>/cache.jsonc (JSONC). Loaded lazily (factories must not do I/O).
 // An empty dir keeps the cache in memory only.
 type zoneCache struct {
 	dir    string
@@ -41,7 +45,7 @@ func (c *zoneCache) loadLocked() {
 		return
 	}
 	var d cacheDoc
-	if json.Unmarshal(b, &d) == nil {
+	if jsonc.Unmarshal(b, &d) == nil {
 		for k, v := range d.Zones {
 			if k != "" && v != "" {
 				c.zones[k] = v
@@ -100,5 +104,5 @@ func (c *zoneCache) saveLocked() error {
 		return err
 	}
 	defer d.Close()
-	return d.WriteJSON(cacheFile, cacheDoc{Zones: c.zones}, 0o600)
+	return d.WriteJSONC(cacheFile, cacheDoc{Zones: c.zones}, cacheHeader, 0o600)
 }

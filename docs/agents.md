@@ -26,7 +26,7 @@ rules for agents are also in [AGENTS.md](../AGENTS.md).
   without changing anything. `check <name> --json` returns
   `{"ok","dryRun","via","error","status"}`; `check --json` with no name returns
   `{"ok","controllers":{"<name>":{...same shape...}}}`.
-- Never read files under `/var/lib/hearthctl/credentials` (or the old `/etc/hearthctl/credentials`).
+- Never read files under `/var/lib/hearthctl/credentials` or the data key in `/etc/hearthctl` (`credstore.encrypted/`, `data.key`).
 
 ## Exit codes
 
@@ -111,7 +111,7 @@ Tools carry MCP annotations: `readOnlyHint` for commands that change nothing,
 
 ### MCP security
 
-- No tool handles secrets. `auth cloudflare` and `auth remove` are not exposed. The
+- No tool handles secrets. `auth cloudflare`, `auth remove` and `auth rotate-key` are not exposed. The
   server instructions tell the agent to ask a human to run `hearthctl auth cloudflare`.
 - Root-only and long-running commands are never exposed: `install`, `uninstall`,
   `self-update` (only `self-update --check` is, as `selfupdate_check`), `daemon`,

@@ -53,14 +53,27 @@ hearthctl get events
 | `/usr/local/bin/hearthctl` | the binary (`root:root` 0755; only root can replace it) |
 | `/etc/hearthctl/` | `root:hearthctl` 2770 (setgid, so new files inherit the group) |
 | `/etc/hearthctl/config.yaml` | desired state (`root:hearthctl` 0660; group members edit it) |
-| `/var/lib/hearthctl/` | `status.json` (persisted status, loaded at start), `cache.json` (zone IDs); `hearthctl:hearthctl` 0750 |
-| `/var/lib/hearthctl/credentials/` | secrets such as the Cloudflare token (`hearthctl:hearthctl` 0700) |
-| `/var/lib/hearthctl/update/` | where the daemon drops update requests (`hearthctl:hearthctl` 0750) |
-| `/var/lib/hearthctl-update/` | written by root only (`root:root` 0755): `result.json` and `bad-versions` of past updates; `private/` (0700) holds the previous binary and the in-progress marker |
+| `/etc/hearthctl/credstore.encrypted/hearthctl-data-key` | the data key, sealed with `systemd-creds` (`root:root` 0600; directory `root:root` 0700) |
+| `/etc/hearthctl/data.key` | the data key as a plain file, only when `systemd-creds` is unavailable (`hearthctl:hearthctl` 0400) |
+| `/etc/systemd/system/hearthctl.service.d/data-key.conf` | drop-in that hands the data key to the daemon (`LoadCredentialEncrypted=` or `LoadCredential=`) |
+| `/var/lib/hearthctl/status.jsonc` | persisted status and recent events, loaded at start (`hearthctl:hearthctl`) |
+| `/var/lib/hearthctl/ddns/cache.jsonc` | Cloudflare zone IDs (safe to delete) |
+| `/var/lib/hearthctl/selfupdate/state.jsonc` | release-check ETag and last check (safe to delete) |
+| `/var/lib/hearthctl/credentials/<name>.enc` | encrypted secrets, e.g. `cloudflare-token.enc` (files 0600, directory `hearthctl:hearthctl` 0700) |
+| `/var/lib/hearthctl/update/request.jsonc` | update request dropped by the daemon (directory `hearthctl:hearthctl` 0750) |
+| `/var/lib/hearthctl-update/result.jsonc` | outcome of the last update (root only writes `/var/lib/hearthctl-update`, `root:root` 0755) |
+| `/var/lib/hearthctl-update/bad-versions.jsonc` | versions that failed to install: `[{version, reason, at}]`; auto-update skips them |
+| `/var/lib/hearthctl-update/private/` | `hearthctl.prev` (previous binary) and `pending.jsonc` (in-progress marker), 0700 |
 | `/run/hearthctl/hearthctl.sock` | control socket (`hearthctl:hearthctl` 0660) |
 
+State files are JSONC: JSON that may carry `//` and `/* */` comments. Each starts with
+a comment saying what it is; hearthctl rewrites them atomically (temp file, fsync,
+rename, directory fsync), so your own comments in them do not survive the next write.
+Config and resource manifests stay YAML. Nothing is kept in a database.
+
 The daemon runs as the unprivileged `hearthctl` user with no capabilities. See
-[Security](security.md#permissions) for who can do what.
+[Security](security.md#permissions) for who can do what, and
+[Security](security.md#encryption-at-rest) for how secrets are encrypted.
 
 ## Updates
 
@@ -79,11 +92,6 @@ within 60s and then stays up for 45s with no config error, at least one running
 controller and at least one successful reconcile; otherwise it is rolled back. With
 every controller disabled an update therefore always rolls back.
 
-Updating from a release that kept credentials in `/etc/hearthctl/credentials`? The
-daemon keeps working (it copies them over at start), but run `sudo hearthctl install`
-once to move them for good and to install the new systemd units
-(`hearthctl-update-recover.service`, longer update timeout).
-
 Config (`controllers.selfupdate.spec`): `interval: 24h` (min `1h`, plus or minus 10%
 jitter), `auto: true`, `prerelease: false`, `repo: cristiansteib/hearthctl`. Set
 `auto: false` to only get notified in `status`. Details:
@@ -101,7 +109,10 @@ in `/usr/local/bin` still self-updates.
 | `NonPublicIP` from `check ddns` | your ISP uses CGNAT; see [Security](security.md#cgnat) |
 | No zone matches in `create rec` | the error lists the zones the token can see; pass `--zone` or fix the token |
 | Config change ignored | `hearthctl config validate`; an invalid file keeps the last good config and reports the error in `status` |
-| An update was skipped | the version is in `/var/lib/hearthctl-update/bad-versions`; delete the line (as root) or run `sudo hearthctl self-update --force` to retry |
+| An update was skipped | the version is in `/var/lib/hearthctl-update/bad-versions.jsonc`; delete its entry (as root) or run `sudo hearthctl self-update --force` to retry |
+| `no data key` / `unavailable` from `auth` or `check` | the data key is missing: `sudo hearthctl install` creates it |
+| `secret was encrypted with a different data key` | an interrupted `auth rotate-key`: run `sudo hearthctl auth rotate-key` again. If the key itself was lost (TPM or `/var/lib/systemd/credential.secret` reset), store the token again with `hearthctl auth cloudflare` |
+| `unseal the data key` errors | `systemd-creds` cannot decrypt the sealed key on this machine (disk moved to other hardware, TPM cleared, `/var/lib/systemd/credential.secret` lost); the secrets are unrecoverable. As root: remove `/etc/hearthctl/credstore.encrypted` and `/var/lib/hearthctl/credentials/*.enc`, run `hearthctl install` (new key), then `hearthctl auth cloudflare` again |
 | `UpdateNotApplied` in `status` | the update helper did not pick up the request: `systemctl status hearthctl-update.path`, `journalctl -u hearthctl-update` |
 | `another update is running` | wait for `hearthctl-update.service` to finish, then retry |
 | `permission_denied` from `install` / `uninstall` / `self-update` mentioning a symlink or unexpected file | someone planted a link in `/etc/hearthctl` or `/var/lib/hearthctl`; inspect it, remove it, re-run |

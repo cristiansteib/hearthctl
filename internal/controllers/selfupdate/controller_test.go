@@ -212,7 +212,7 @@ func TestPrerelease(t *testing.T) {
 
 func TestBadVersionSkipped(t *testing.T) {
 	e := setup(t, "v1.1.0", DefaultSpec(), false)
-	e.res.AddBadVersion("v1.2.0")
+	e.res.AddBadVersion("v1.2.0", "test", time.Now())
 	e.res.WriteResult(update.Result{Version: "v1.2.0", Error: "health: timeout"})
 	// Results in the daemon's own (writable) update dir are ignored.
 	e.dir.WriteResult(update.Result{Version: "v1.2.0", Success: true})

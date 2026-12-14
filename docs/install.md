@@ -8,12 +8,25 @@ How to install, upgrade and remove hearthctl. Back to the [README](../README.md)
 `hearthctl` system user and group, adds your admin user to that group, copies the
 binary to `/usr/local/bin/hearthctl`, creates `/etc/hearthctl`, `/var/lib/hearthctl`
 (with `credentials/`) and the root-only `/var/lib/hearthctl-update` with the right
-owners and modes, writes a default config, installs the systemd units (the daemon, the
-update helper and its boot-time recovery unit), and starts the service. Re-running it
-upgrades the binary and restarts the daemon. It also moves credentials from the old
-`/etc/hearthctl/credentials` (used by older releases) to `/var/lib/hearthctl/credentials`
-and removes the old directory; the `credentials-migrate` step reports it. It refuses
-(exit 5) to work through a symlink or unexpected file found in those directories.
+owners and modes, writes a default config, creates the **data key** that encrypts
+stored credentials, installs the systemd units (the daemon, the update helper and its
+boot-time recovery unit, plus a drop-in that hands the data key to the daemon), and
+starts the service. Re-running it upgrades the binary and restarts the daemon; an
+existing data key is always kept. It refuses (exit 5) to work through a symlink or
+unexpected file found in those directories.
+
+The `data-key` step reports how the key is stored:
+
+```
+STEP      TARGET                                                 STATE    DETAIL
+data-key  /etc/hearthctl/credstore.encrypted/hearthctl-data-key  changed  sealed with systemd-creds (host)
+```
+
+`sealed with systemd-creds (tpm2)` when the machine has a TPM2 chip, `(host)` with the
+host key only (`systemd-creds`, systemd 250 or newer: Debian 12, Raspberry Pi OS
+bookworm), or `key file (systemd-creds unavailable)` with the target
+`/etc/hearthctl/data.key` on older systems. What each protects against:
+[Security](security.md#encryption-at-rest).
 
 The install script is a thin front-end for it. It detects the architecture (amd64,
 arm64, armv7, armv6), downloads the release archive and `checksums.txt`, verifies the

@@ -1,6 +1,6 @@
 // Package selfupdate checks for new hearthctl releases and, when auto is on,
 // asks the root update helper (hearthctl-update.path) to install them by
-// writing <state>/update/request.json. It never downloads or installs
+// writing <state>/update/request.jsonc. It never downloads or installs
 // anything itself: the daemon stays unprivileged.
 package selfupdate
 

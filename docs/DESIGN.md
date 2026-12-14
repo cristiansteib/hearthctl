@@ -39,7 +39,9 @@ hearthctl tui           # TUI (Bubble Tea), a client of the same API + config
 | `internal/runtime` | `types.go` (contract, frozen), `manager.go`, `workqueue.go`, `sources.go` (ticker, manual), `status.go` (StatusRecorder impl + persistence + event ring) |
 | `internal/runtime/netlinksrc` | Linux netlink source (addr + route changes, debounced); stub on non-linux |
 | `internal/config` | `types.go` (contract, frozen), `load.go` (Load/Save atomic/Validate/Default), `edit.go` (node-level `Update`/`Doc`, comment-preserving; `WriteValidated` for whole-file writes), `lock_unix.go` (flock on `<config>.lock`), `watch.go` (fsnotify, debounced, handles editor rename-replace) |
-| `internal/secrets` | `store.go` (contract, frozen), `file.go` (FileStore with $CREDENTIALS_DIRECTORY fallback) |
+| `internal/secrets` | `store.go` (contract, frozen), `encrypted.go` (EncryptedStore: `<name>.enc`, atomic, symlink-safe; `Reencrypt` for key rotation), `envelope.go` (AES-256-GCM envelope), `key.go` (KeyLoader: data key from $CREDENTIALS_DIRECTORY, the systemd-creds credential, or the key file). See [Storage](#storage) |
+| `internal/jsonc` | JSONC for state files: `Strip` (comments, trailing commas), `Unmarshal`, `Marshal(v, header)` |
+| `internal/safefs` | symlink-safe, descriptor-based file primitives; every durable write (`WriteFile`, `WriteFileExclusive`, `WriteJSONC`: temp, fsync, rename or link, dir fsync) |
 | `internal/systemd` | `notify.go`: sd_notify (READY=1 sent only by the daemon once the API socket listens; the manager sends STATUS=, WATCHDOG=1, STOPPING=1) over $NOTIFY_SOCKET, watchdog interval from $WATCHDOG_USEC; hand-written, no dep |
 | `internal/api` | `types.go` (contract, frozen), `server.go`, `client.go` |
 | `internal/cli` | cobra commands, output helpers (`--json`/table), exit codes, `schema` |
@@ -80,7 +82,7 @@ Use `log/slog` for logging; stdlib `net/http` for HTTP.
   enabled controllers, stop disabled ones (cancel ctx, wait), call `Configure` on
   changed specs then enqueue. The manager reconciling its own controller set is
   itself level-based.
-- Status persisted (atomic write) to `<state>/status.json` on change (debounced),
+- Status persisted (atomic write, JSONC) to `<state>/status.jsonc` on change (debounced),
   loaded at start so `status` is meaningful right after restart. To spare SD
   cards, a change of only the reconcile timestamps (`lastReconcileTime`,
   `lastSuccessTime`, `nextReconcileTime`) or of volatile details (a controller's
@@ -140,7 +142,7 @@ Reconcile (key = DefaultKey; one pass handles all records):
    198.18.0.0/15, 240.0.0.0/4, ULA fc00::/7, 64:ff9b::/96 → error `NonPublicIP`
    with hint mentioning CGNAT / Cloudflare Tunnel.
 2. **Observe actual**: for each record, resolve zone ID by name (cache in status
-   details + `<StateDir>/cache.json`; invalidate on 404/401/403) and list records by
+   details + `<StateDir>/cache.jsonc`; invalidate on 404/401/403) and list records by
    name+type. Only `active` zones count: none → `ZoneNotFound`; more than one
    active zone with that name → `AmbiguousZone` (no writes). 0 records found → create if `create: true` else condition `RecordMissing`.
    >1 found → refuse (`AmbiguousRecord`), never pick one.
@@ -307,6 +309,96 @@ disable, toggle dry-run) → DDNS records editor (add/remove record) → Auth
 the daemon is down (shows banner, config editing still works). Keys shown in a
 footer; `?` help; `q` quit.
 
+## Storage
+
+No database. Three kinds of files, each with one format and one write path:
+
+| What | Format | Written by |
+|---|---|---|
+| desired state: `config.yaml`, resource manifests | YAML (comments kept by `config.Update`) | `config.Update` / `config.WriteValidated` |
+| machine-written state | JSONC, `*.jsonc` | `jsonc.Marshal` + `safefs` |
+| secrets | encrypted envelope, `<name>.enc` | `secrets.EncryptedStore` |
+
+**State files (JSONC).** `status.jsonc` (daemon), `ddns/cache.jsonc` and
+`selfupdate/state.jsonc` (controller state dirs), `update/request.jsonc` (daemon →
+root), `/var/lib/hearthctl-update/{result.jsonc,bad-versions.jsonc}` and
+`private/pending.jsonc` (root). Each starts with `//` lines saying what it is and that
+hearthctl rewrites it, then indented JSON. Readers accept `//` and `/* */` comments
+and trailing commas (`jsonc.Strip`, string- and escape-aware), so a human can annotate
+or hand-fix a file; the next write drops their comments. `bad-versions.jsonc` is an
+array of `{version, reason, at}`; an empty file means none. There are no fallbacks to
+older names or formats.
+
+**ACID writes.** Every write goes through `internal/safefs`: exclusive temp file in the
+same directory, write, `fchmod`, optional `fchown`, `fsync`, `renameat` (or `linkat`
+for `WriteFileExclusive`, which never replaces), directory `fsync`. Readers see the old
+file or the new one, never a mix. Root opens everything below directories a less
+trusted user can write without following links (see [Users and permissions](#users-and-permissions-least-privilege-few-sudos)).
+
+**Secrets.** `/var/lib/hearthctl/credentials/<name>.enc` (dir `hearthctl:hearthctl`
+0700, files 0600). Envelope, one JSON object:
+`{"v":1,"alg":"AES-256-GCM","kid":"<16 hex>","nonce":"<b64>","ct":"<b64>"}`. Random
+96-bit nonce per write (`crypto/rand`); AAD = `"hearthctl-secret\0v1\0" + name`, so a
+file renamed to another secret, a changed version field or any bit flip fails
+authentication. `kid` = first 8 bytes of SHA-256 over a domain-separated key (public;
+it tells which key a file needs). Values are trimmed of trailing newlines on read and
+never logged or returned by the API.
+
+**Data key.** 32 random bytes, created by `hearthctl install` (root) when absent and
+never replaced by it (that would orphan every secret):
+
+1. `systemd-creds` present (systemd ≥ 250): `systemd-creds encrypt --with-key=auto --tpm2-pcrs=
+   --name=hearthctl-data-key - -` (key on stdin, credential on stdout; decrypted once
+   to check), written through safefs to
+   `/etc/hearthctl/credstore.encrypted/hearthctl-data-key` (`root:root` 0600; the
+   directory `root:root` 0700, created with `ensureSubDir` inside the group-writable,
+   setgid `/etc/hearthctl`). Drop-in `/etc/systemd/system/hearthctl.service.d/data-key.conf`:
+   `LoadCredentialEncrypted=hearthctl-data-key:<that path>`. Install step `data-key`,
+   detail `sealed with systemd-creds (tpm2)` when `systemd-creds has-tpm2` succeeds,
+   else `(host)`.
+2. Otherwise (missing, or encrypt/decrypt-back failed): `/etc/hearthctl/data.key`
+   `hearthctl:hearthctl` 0400 (`WriteFileExclusive`), drop-in
+   `LoadCredential=hearthctl-data-key:/etc/hearthctl/data.key`, detail
+   `key file (systemd-creds unavailable)` (plus `: <error>` when it failed). A later
+   install with a working `systemd-creds` seals the same key and removes the file.
+
+Who reads it (`secrets.KeyLoader`, first match wins): the daemon from
+`$CREDENTIALS_DIRECTORY/hearthctl-data-key` (a per-service ramfs systemd fills at
+start); root (the `auth` fallback, `auth status` verification, `create rec` zone
+lookup while the daemon is down) by piping the sealed file through `systemd-creds
+decrypt --name=hearthctl-data-key - -`, or by reading the key file; a key file not
+owned by root or `hearthctl` is refused (a group member could plant one). Non-root
+users get `permission_denied`. In a development checkout (config outside
+`/etc/hearthctl`) the first use creates `<config dir>/data.key`. The key never appears
+in argv, the environment, logs or temp files, and buffers holding it are cleared after
+use where practical (Go may still leave copies in memory).
+
+**Rotation** (`hearthctl auth rotate-key`, root): read the current key(s), including
+a `.next` key of an interrupted run → stop the daemon if active → seal a new key and
+write it as `<key>.next` (durable) → `EncryptedStore.Reencrypt`: decrypt each secret
+with the key matching its `kid`, write every new envelope to a temp file (fsync), and
+only then rename them all into place, dir fsync; any failure before the renames removes
+the temps and the `.next` key and leaves everything on the old key → rename
+`<key>.next` over the key, remove the other form if the storage changed, update the
+drop-in (daemon-reload) → start the daemon again. A crash mid-swap leaves secrets
+under the old or the `.next` key; re-running finishes. Output
+`{rotated, keyId, keyStorage, restarted}`. Never exposed over MCP.
+
+**Threat model.** Encryption at rest protects copies of the storage, not the running
+host: root, or code running as `hearthctl`, can always use the token.
+
+- TPM2 sealing: a copy of the SD card, disk or a backup cannot decrypt the secrets
+  (the key needs this machine's TPM). `--tpm2-pcrs=` disables PCR binding on purpose:
+  a firmware or Secure Boot update on a home server must not lock the secrets away.
+- Host-key sealing: protects files copied without `/var/lib/systemd/credential.secret`
+  (e.g. a backup of `/etc` and `/var/lib/hearthctl` only); a full-disk image contains
+  the host key and can decrypt.
+- Key file fallback: only protects against someone reading the secrets directory
+  alone; anyone with `/etc/hearthctl/data.key` can decrypt.
+
+`uninstall` keeps the credstore, the key file and the secrets; `uninstall --purge`
+removes them with `/etc/hearthctl` and `/var/lib/hearthctl`.
+
 ## systemd
 
 `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, `Restart=always`, `RestartSec=5`,
@@ -317,6 +409,8 @@ hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
 Runs as root with `Group=hearthctl` (so /run/hearthctl and the 0660 socket are group-accessible) for now (future backups need broad read access); capabilities
 bounded to none (`CapabilityBoundingSet=` empty; revisit for backups, which will
 need CAP_DAC_READ_SEARCH). Socket group `hearthctl` so a non-root admin can use the CLI.
+The data key comes in as the systemd credential `hearthctl-data-key` through the drop-in
+`hearthctl.service.d/data-key.conf` written by `install` (see [Storage](#storage)).
 
 ## Internal Go APIs between packages (fixed — implement exactly these)
 
@@ -336,8 +430,18 @@ func DecodeSpec(cc ControllerConfig, v any) error       // decodes cc.Spec (empt
 func EncodeSpec(cc *ControllerConfig, v any) error      // encodes v into cc.Spec
 func Watch(ctx context.Context, path string, onChange func()) error  // blocks; debounced 500ms; survives rename-replace
 
-// internal/secrets (file.go)
-func NewFileStore(dir string) *FileStore                // implements Store; honours $CREDENTIALS_DIRECTORY for reads
+// internal/secrets (encrypted.go / key.go / envelope.go)
+func NewEncryptedStore(dir string, keys KeySource) *EncryptedStore // implements Store; <name>.enc
+func (s *EncryptedStore) Reencrypt(keys [][]byte, newKey []byte) (int, error)
+type KeySource interface{ DataKey() ([]byte, error) }   // fresh copy per call; caller clears it
+type KeyLoader struct{ Files KeyFiles; CredentialsDir string; Unseal func([]byte) ([]byte, error); CreatePlain bool; TrustedUIDs []int }
+func Seal(key []byte, name string, plaintext []byte) ([]byte, error)
+func Open(key []byte, name string, data []byte) ([]byte, error)  // ErrWrongKey, ErrCorrupt
+
+// internal/jsonc
+func Strip(data []byte) ([]byte, error)
+func Unmarshal(data []byte, v any) error
+func Marshal(v any, header string) ([]byte, error)      // "// " header lines + indented JSON + "\n"
 
 // internal/systemd (notify.go)
 func Notify(state string) (sent bool, err error)        // no-op (false,nil) when $NOTIFY_SOCKET unset
@@ -423,14 +527,14 @@ repo. Releases are free to download and **ed25519-signed**; nothing needs a toke
 |---|---|
 | `hearthctl` system user+group | runs the daemon (`User=hearthctl`, `Group=hearthctl`), owns /var/lib/hearthctl (including credentials/), /run/hearthctl |
 | members of group `hearthctl` (admins) | use the CLI/TUI **without sudo**: talk to the socket, edit config, store credentials (through the daemon) |
-| root (sudo) | only `install`, `uninstall`, `self-update` (manual), and the update helper units |
+| root (sudo) | only `install`, `uninstall`, `self-update` (manual), `auth rotate-key`, and the update helper units |
 
 Filesystem:
 - `/usr/local/bin/hearthctl` root:root 0755 (only root can replace it).
-- `/etc/hearthctl` root:hearthctl **2770** (setgid so new files get the group); `config.yaml` 0660 root:hearthctl. `config.Save` / `config.Update` keep group + mode 0660 and works for group members (atomic temp+rename in the setgid dir).
-- `/var/lib/hearthctl` hearthctl:hearthctl 0750 (StateDirectory); `/var/lib/hearthctl/update/` 0750 is where the daemon drops update requests (only `request.json`).
-- `/var/lib/hearthctl/credentials` hearthctl:hearthctl 0700 (`config.DefaultSecretsDir`; daemon + root only). Credentials never live in the group-writable `/etc/hearthctl`; `install` moves files from the old `/etc/hearthctl/credentials` here (symlink-safe) and removes the old directory once empty. Until then the daemon copies missing secrets from the old location at start (covers a self-update from an older release, which replaces only the binary).
-- `/var/lib/hearthctl-update` root:root 0755: `result.json` and `bad-versions` (0644, read by the daemon); `private/` 0700 holds `hearthctl.prev` (previous binary) and `pending.json` (in-progress marker). Only root writes here.
+- `/etc/hearthctl` root:hearthctl **2770** (setgid so new files get the group); `config.yaml` 0660 root:hearthctl; the data key: `credstore.encrypted/` root:root 0700 with `hearthctl-data-key` root:root 0600, or the fallback `data.key` hearthctl:hearthctl 0400 (see [Storage](#storage)). `config.Save` / `config.Update` keep group + mode 0660 and works for group members (atomic temp+rename in the setgid dir).
+- `/var/lib/hearthctl` hearthctl:hearthctl 0750 (StateDirectory); `/var/lib/hearthctl/update/` 0750 is where the daemon drops update requests (only `request.jsonc`).
+- `/var/lib/hearthctl/credentials` hearthctl:hearthctl 0700 (`config.DefaultSecretsDir`; daemon + root only): encrypted `<name>.enc` files, 0600. Credentials never live in the group-writable `/etc/hearthctl`.
+- `/var/lib/hearthctl-update` root:root 0755: `result.jsonc` and `bad-versions.jsonc` (0644, read by the daemon); `private/` 0700 holds `hearthctl.prev` (previous binary) and `pending.jsonc` (in-progress marker). Only root writes here.
 - `/run/hearthctl-update.lock` root 0600: flock held by `self-update` for a whole install or recovery.
 - `/run/hearthctl` hearthctl:hearthctl 0750 + socket 0660 → group members can connect. (RuntimeDirectory is chowned to User/Group by systemd.)
 
@@ -447,7 +551,7 @@ descriptor. A symlink, FIFO, device, hard link or wrong owner is refused with
 Credentials go **through the daemon** so non-root admins never need to read/write the
 credentials dir:
 - API: `GET /v1/secrets` → []secrets.Info ; `PUT /v1/secrets/{name}` body `{"value":"..."}` → secrets.Info ; `DELETE /v1/secrets/{name}`. Name validated; values never returned or logged; body limit 16 KiB. `GET /v1/providers/cloudflare/zones` → `[]api.Zone{id,name,status}` (see "Cloudflare provider + auth").
-- CLI `auth cloudflare|remove|status` use the API when the daemon is reachable. When it is not: if euid==0 write the file directly (symlink-safe; the directory and the new file are fchowned to hearthctl before the rename); otherwise error `unavailable` with hint.
+- CLI `auth cloudflare|remove|status` use the API when the daemon is reachable. When it is not: if euid==0 use the encrypted store directly (data key unsealed with `systemd-creds decrypt` or read from the key file; symlink-safe; the directory and the new file are fchowned to hearthctl before the rename); otherwise error `unavailable` with hint.
 - `check <controller>` when the daemon is reachable runs **in the daemon**: `POST /v1/controllers/{name}/check` → builds a fresh, throwaway instance of the controller with DryRun=true + MemoryStatus, Configure from current config, one Reconcile (60s), returns ControllerStatus (doesn't touch the live controller's status). Falls back to in-process when the daemon is down (works as root or in dev mode).
 
 Commands that need root: `install`, `uninstall`, `self-update` (without `--check`). Everything else must work for a group member. New group membership needs a re-login (`newgrp hearthctl`) — `install` prints that.
@@ -458,10 +562,11 @@ Commands that need root: `install`, `uninstall`, `self-update` (without `--check
 1. Create group+user `hearthctl` (`groupadd --system`, `useradd --system --gid hearthctl --home-dir /var/lib/hearthctl --no-create-home --shell /usr/sbin/nologin`; fall back to busybox `addgroup -S`/`adduser -S` if needed).
 2. Add admins to the group: `--admin` values, default `$SUDO_USER` if set and not root.
 3. Copy the running executable to `/usr/local/bin/hearthctl` (atomic; skip if same path / identical sha256).
-4. Create dirs with the ownership/modes above (symlink-safe; a new dir is made 0700 and then chmodded); migrate `/etc/hearthctl/credentials/*` (regular files only) into `/var/lib/hearthctl/credentials` and remove the old dir if empty (step `credentials-migrate`); hand credential files to hearthctl 0600; write the default config if none (exclusive temp + rename), else fix its owner/mode through the descriptor.
-5. Write the systemd units (embedded in the binary from `deploy/systemd/` via a tiny `deploy` package with `//go:embed`), `systemctl daemon-reload`, `enable hearthctl-update-recover.service`, `enable --now hearthctl.service hearthctl-update.path` unless `--no-start`.
-6. Print (or JSON) what changed + next steps.
-`hearthctl uninstall [--purge]` reverses it (keeps /etc/hearthctl, /var/lib/hearthctl and /var/lib/hearthctl-update unless --purge, which removes them symlink-safely plus the update lock; never removes the user's other data; removes the system user only with --purge).
+4. Create dirs with the ownership/modes above (symlink-safe; a new dir is made 0700 and then chmodded); hand credential files to hearthctl 0600; write the default config if none (exclusive temp + rename), else fix its owner/mode through the descriptor.
+5. Data key (step `data-key`): keep an existing one, else create and seal it, or fall back to the key file ([Storage](#storage)).
+6. Write the systemd units (embedded in the binary from `deploy/systemd/` via a tiny `deploy` package with `//go:embed`) and the data-key drop-in, `systemctl daemon-reload`, `enable hearthctl-update-recover.service`, `enable --now hearthctl.service hearthctl-update.path` unless `--no-start` (restart a running daemon when the binary, a unit or the drop-in changed).
+7. Print (or JSON) what changed + next steps.
+`hearthctl uninstall [--purge]` reverses it (removes the units and the data-key drop-in; keeps /etc/hearthctl — with the data key —, /var/lib/hearthctl — with the encrypted secrets — and /var/lib/hearthctl-update unless --purge, which removes them symlink-safely plus the update lock; never removes the user's other data; removes the system user only with --purge).
 
 Front-ends (thin; all real logic is in `hearthctl install`):
 - **curl**: `curl -fsSL https://raw.githubusercontent.com/cristiansteib/hearthctl/main/scripts/install.sh | sudo sh` → detects arch, resolves latest tag via `https://api.github.com/repos/cristiansteib/hearthctl/releases/latest` (or `--version`), downloads the archive + `checksums.txt` (+ `.sig`), verifies sha256 (and the ed25519 signature with `openssl pkeyutl -verify -rawin` when openssl ≥1.1.1 is present; warn if not), extracts to a temp dir, runs `./hearthctl install`. Env `HEARTHCTL_RELEASE_BASE` overrides the download base (for e2e tests).
@@ -483,13 +588,13 @@ checksums.txt.sig                       # base64(ed25519 signature over the exac
 ## Self-update ("hypercheap")
 
 Split by privilege:
-1. **`selfupdate` controller** (in the daemon, unprivileged, enabled by default by `config init`/`install`). Spec: `interval: 24h` (min 1h, ±10% jitter), `auto: true`, `prerelease: false`, `repo: cristiansteib/hearthctl`. Reconcile: one **conditional** `GET https://api.github.com/repos/<repo>/releases/latest` with `If-None-Match: <etag>` (ETag persisted in StateDir; 304 = no body, doesn't count against rate limits); compare semver with the running version. Status details: `{current, latest, updateAvailable, lastCheck, devBuild, requested, lastUpdateResult}`. If newer and `auto` → atomically write `/var/lib/hearthctl/update/request.json` `{"version":"vX.Y.Z","requestedAt":...}` and emit an event. `lastUpdateResult` and the skipped versions are read from the root-written `/var/lib/hearthctl-update/{result.json,bad-versions}` (`update.DefaultStateDir`), never from the daemon's own writable dir. No downloads in the daemon. Cost: one tiny HTTPS request per day.
-2. **`hearthctl-update.path`** (root) watches `PathModified=/var/lib/hearthctl/update/request.json` → starts **`hearthctl-update.service`** (`Type=oneshot`, root, `ExecStart=/usr/local/bin/hearthctl self-update --yes --from-request`, hardened, `TimeoutStartSec=15min`; the updater's own deadline is 12min so it can still roll back before systemd kills it). A request for the latest version that is older than 1h with no `result.json` for that version means the helper did not run: the controller rewrites it (new `requestedAt`, so the path unit fires again) and sets `Degraded` reason `UpdateNotApplied` with the hint `systemctl status hearthctl-update.path`.
+1. **`selfupdate` controller** (in the daemon, unprivileged, enabled by default by `config init`/`install`). Spec: `interval: 24h` (min 1h, ±10% jitter), `auto: true`, `prerelease: false`, `repo: cristiansteib/hearthctl`. Reconcile: one **conditional** `GET https://api.github.com/repos/<repo>/releases/latest` with `If-None-Match: <etag>` (ETag persisted in StateDir; 304 = no body, doesn't count against rate limits); compare semver with the running version. Status details: `{current, latest, updateAvailable, lastCheck, devBuild, requested, lastUpdateResult}`. If newer and `auto` → atomically write `/var/lib/hearthctl/update/request.jsonc` `{"version":"vX.Y.Z","requestedAt":...}` and emit an event. `lastUpdateResult` and the skipped versions are read from the root-written `/var/lib/hearthctl-update/{result.jsonc,bad-versions.jsonc}` (`update.DefaultStateDir`), never from the daemon's own writable dir. No downloads in the daemon. Cost: one tiny HTTPS request per day.
+2. **`hearthctl-update.path`** (root) watches `PathModified=/var/lib/hearthctl/update/request.jsonc` → starts **`hearthctl-update.service`** (`Type=oneshot`, root, `ExecStart=/usr/local/bin/hearthctl self-update --yes --from-request`, hardened, `TimeoutStartSec=15min`; the updater's own deadline is 12min so it can still roll back before systemd kills it). A request for the latest version that is older than 1h with no `result.jsonc` for that version means the helper did not run: the controller rewrites it (new `requestedAt`, so the path unit fires again) and sets `Degraded` reason `UpdateNotApplied` with the hint `systemctl status hearthctl-update.path`.
 3. **`hearthctl-update-recover.service`** (root, `Type=oneshot`, `Before=hearthctl.service`, `WantedBy=multi-user.target`, hardened, no network) runs `hearthctl self-update --recover` at boot.
 4. **`hearthctl self-update [--check] [--version vX.Y.Z] [--allow-downgrade] [--force] [--from-request] [--recover] [--yes]`**:
    - `--check`: no root needed; prints `{current, latest, updateAvailable, devBuild}`.
-   - Install path (root): take an exclusive non-blocking `flock` on `/run/hearthctl-update.lock` (created 0600, `O_NOFOLLOW`) for the whole install/rollback — a second caller fails fast with `unavailable` and the hint "another update is running" → make sure `/var/lib/hearthctl-update` (0755) and `private/` (0700) exist, are directories owned by root and not symlinks → if `private/pending.json` exists, recover first (see `--recover`) and stop → resolve target (request file / flag / latest) → refuse downgrades unless `--allow-downgrade` → refuse dev builds unless `--force` → download `checksums.txt` + `.sig`, **verify signature with the embedded key** (hard fail), download the arch archive, verify sha256, extract `hearthctl` to a unique temp file in `/usr/local/bin` (`os.CreateTemp`) → run it with `version --json` and check reported version + that it executes on this arch (the version is recorded in `bad-versions` only when the binary ran and was wrong: clean non-zero exit, wrong version/OS, bad output; timeouts, cancellation and transient exec errors fail the update without banning the version) → ask `systemctl is-active hearthctl` (an error here aborts before anything changed) → copy the old binary to `private/hearthctl.prev` (its sha256 kept in memory) → write `private/pending.json` `{version, previous, previousSha256, startedAt}` → atomic rename → if the daemon was active: `systemctl restart hearthctl`, poll `GET /v1/health` (each call bounded by min(10s, 5x poll interval); a hung call counts as an unhealthy tick) up to 60s until it reports the new version, then require it to stay stable for a window (default 45s; hidden env `HEARTHCTL_UPDATE_STABILITY` overrides it in e2e builds only): same `startedAt`, empty `configError`, and at the end `controllers > 0`, `reconcilesOK > 0` and an unchanged `systemctl show -p NRestarts --value hearthctl` → any failure or error after the swap: restore `.prev` (after re-checking its sha256), restart, record the version in `/var/lib/hearthctl-update/bad-versions` (auto-update skips it) and exit non-zero; never report success on an error path → remove `pending.json` (kept if the restore itself failed, for `--recover`). Write `/var/lib/hearthctl-update/result.json` (read by the controller into status). `--from-request` reads `request.json` symlink-safely (the dir is opened `O_NOFOLLOW|O_DIRECTORY` and must be owned by the hearthctl user; the file is opened by `openat` `O_NOFOLLOW|O_NONBLOCK`, must be a regular file of at most 4 KiB) and deletes it with `unlinkat` when done (not when another update holds the lock).
-   - `--recover` (root): under the same lock, if `private/pending.json` exists (power loss or killed mid-update) restore the previous binary (sha256 checked against the marker), record the target in `bad-versions` only if the swap happened (the installed binary's sha256 differs from the marker's `previousSha256`), write `result.json` (`rolledBack`), clear the marker, and restart the daemon if it is running. Without a marker it does nothing.
+   - Install path (root): take an exclusive non-blocking `flock` on `/run/hearthctl-update.lock` (created 0600, `O_NOFOLLOW`) for the whole install/rollback — a second caller fails fast with `unavailable` and the hint "another update is running" → make sure `/var/lib/hearthctl-update` (0755) and `private/` (0700) exist, are directories owned by root and not symlinks → if `private/pending.jsonc` exists, recover first (see `--recover`) and stop → resolve target (request file / flag / latest) → refuse downgrades unless `--allow-downgrade` → refuse dev builds unless `--force` → download `checksums.txt` + `.sig`, **verify signature with the embedded key** (hard fail), download the arch archive, verify sha256, extract `hearthctl` to a unique temp file in `/usr/local/bin` (`os.CreateTemp`) → run it with `version --json` and check reported version + that it executes on this arch (the version is recorded in `bad-versions.jsonc` (with the reason and time) only when the binary ran and was wrong: clean non-zero exit, wrong version/OS, bad output; timeouts, cancellation and transient exec errors fail the update without banning the version) → ask `systemctl is-active hearthctl` (an error here aborts before anything changed) → copy the old binary to `private/hearthctl.prev` (its sha256 kept in memory) → write `private/pending.jsonc` `{version, previous, previousSha256, startedAt}` → atomic rename → if the daemon was active: `systemctl restart hearthctl`, poll `GET /v1/health` (each call bounded by min(10s, 5x poll interval); a hung call counts as an unhealthy tick) up to 60s until it reports the new version, then require it to stay stable for a window (default 45s; hidden env `HEARTHCTL_UPDATE_STABILITY` overrides it in e2e builds only): same `startedAt`, empty `configError`, and at the end `controllers > 0`, `reconcilesOK > 0` and an unchanged `systemctl show -p NRestarts --value hearthctl` → any failure or error after the swap: restore `.prev` (after re-checking its sha256), restart, record the version in `/var/lib/hearthctl-update/bad-versions.jsonc` (auto-update skips it) and exit non-zero; never report success on an error path → remove `pending.jsonc` (kept if the restore itself failed, for `--recover`). Write `/var/lib/hearthctl-update/result.jsonc` (read by the controller into status). `--from-request` reads `request.jsonc` symlink-safely (the dir is opened `O_NOFOLLOW|O_DIRECTORY` and must be owned by the hearthctl user; the file is opened by `openat` `O_NOFOLLOW|O_NONBLOCK`, must be a regular file of at most 4 KiB) and deletes it with `unlinkat` when done (not when another update holds the lock).
+   - `--recover` (root): under the same lock, if `private/pending.jsonc` exists (power loss or killed mid-update) restore the previous binary (sha256 checked against the marker), record the target in `bad-versions.jsonc` only if the swap happened (the installed binary's sha256 differs from the marker's `previousSha256`), write `result.jsonc` (`rolledBack`), clear the marker, and restart the daemon if it is running. Without a marker it does nothing.
    - Test-only crash hook: a binary built with `-ldflags "-X github.com/cristiansteib/hearthctl/internal/cli.e2eCrashDaemon=1"` makes `hearthctl daemon` log `e2e crash hook` and exit 1 before READY (`version --json` still works), so the e2e suite can exercise health-check failure and rollback. Never set in release builds.
    - If the running executable is not `/usr/local/bin/hearthctl` (e.g. a mise install), refuse with hint `mise upgrade hearthctl` (unless `--force`).
    - Base URLs overridable by hidden env vars `HEARTHCTL_UPDATE_API_BASE` (default https://api.github.com) and `HEARTHCTL_RELEASE_BASE` (default https://github.com/<repo>/releases/download) for e2e tests. Likewise `HEARTHCTL_CLOUDFLARE_API_BASE` for the Cloudflare client default base URL. These test-only overrides (and `HEARTHCTL_UPDATE_STABILITY`) work in e2e builds only: `internal/testhooks` ignores them unless the binary is linked with `-X github.com/cristiansteib/hearthctl/internal/testhooks.enabled=1` (as `test/e2e/run.sh` does) or runs under `go test`, so a release binary cannot be pointed at another update or DNS server through its environment. `scripts/install.sh` keeps honouring `HEARTHCTL_RELEASE_BASE` for its own download.

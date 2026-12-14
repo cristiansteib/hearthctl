@@ -201,7 +201,7 @@ func TestDirRefusesSymlinks(t *testing.T) {
 	if r, err := d.ReadRequest(); err != nil || r.Version != "v1.0.0" {
 		t.Fatalf("%+v %v", r, err)
 	}
-	// A symlinked result.json is replaced, not followed.
+	// A symlinked result.jsonc is replaced, not followed.
 	os.Symlink(outside, filepath.Join(string(d), ResultFile))
 	if err := d.WriteResult(Result{Version: "v1"}); err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestRequestDirSafe(t *testing.T) {
 	if err := rd.Remove(); err != nil {
 		t.Fatalf("remove missing: %v", err)
 	}
-	// symlinked or hard-linked request.json, oversized request: refused.
+	// symlinked or hard-linked request.jsonc, oversized request: refused.
 	os.Symlink(outside, filepath.Join(dir, RequestFile))
 	if _, err := rd.Read(); !errors.Is(err, safefs.ErrUnsafe) {
 		t.Fatalf("symlink: %v", err)
@@ -430,7 +430,7 @@ func TestInstallSuccess(t *testing.T) {
 		t.Fatalf("mode %v", fi.Mode())
 	}
 	if r, _ := in.Results().ReadResult(); !r.Success || r.Version != "v1.2.0" || r.Previous != "v1.1.0" {
-		t.Fatalf("result.json %+v", r)
+		t.Fatalf("result.jsonc %+v", r)
 	}
 	// layout: state 0755 with a world-readable result, private 0700 with no marker left
 	for p, want := range map[string]os.FileMode{in.StateDir: 0o755, filepath.Join(in.StateDir, PrivateDir): 0o700, filepath.Join(in.StateDir, ResultFile): 0o644, privPath(in, PrevBinaryFile): 0o600} {
@@ -508,7 +508,7 @@ func TestInstallRollbackOnUnhealthy(t *testing.T) {
 				t.Fatal("bad version not recorded")
 			}
 			if r, _ := in.Results().ReadResult(); r.Success || !r.RolledBack || r.Error == "" {
-				t.Fatalf("result.json %+v", r)
+				t.Fatalf("result.jsonc %+v", r)
 			}
 			if _, err := os.Stat(privPath(in, PendingFile)); !os.IsNotExist(err) {
 				t.Fatal("pending marker left after rollback")
@@ -576,11 +576,11 @@ func TestInstallVerificationFailuresLeaveBinary(t *testing.T) {
 				t.Fatalf("binary touched: %q restarts=%d", readFile(t, bin), h.restarts)
 			}
 			if r, _ := in.Results().ReadResult(); r.Success || r.Error == "" {
-				t.Fatalf("result.json %+v", r)
+				t.Fatalf("result.jsonc %+v", r)
 			}
 			wantBad := strings.HasPrefix(name, "sanity")
 			if in.Results().IsBad("v1.2.0") != wantBad {
-				t.Fatalf("bad-versions: %v", wantBad)
+				t.Fatalf("bad-versions.jsonc: %v", wantBad)
 			}
 			if ents, _ := os.ReadDir(filepath.Dir(bin)); len(ents) != 1 {
 				t.Fatalf("temp files left: %v", ents)

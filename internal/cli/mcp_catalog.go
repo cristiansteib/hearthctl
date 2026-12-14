@@ -34,7 +34,7 @@ const mcpCoreFeature = "core"
 // secrets through the agent's context.
 var mcpNever = []string{
 	"daemon", "tui", "install", "uninstall", "mcp", "schema", "self-update",
-	"auth cloudflare", "auth remove", "config init", "edit", "skill", "logs",
+	"auth cloudflare", "auth remove", "auth rotate-key", "config init", "edit", "skill", "logs",
 }
 
 // mcpCoreTools are the generic tools of the core server (CLI paths).

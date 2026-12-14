@@ -401,8 +401,8 @@ func (s *Server) fail(w http.ResponseWriter, name string, err error) {
 		status, e = http.StatusBadRequest, Error{Code: CodeInvalidArgument, Message: err.Error(), Hint: "delete unused secrets first"}
 	case errors.Is(err, secrets.ErrInvalidName):
 		status, e = http.StatusBadRequest, Error{Code: CodeInvalidArgument, Message: err.Error()}
-	case errors.Is(err, secrets.ErrReadOnly):
-		status, e = http.StatusForbidden, Error{Code: CodePermissionDenied, Message: err.Error(), Hint: "this secret is provided by systemd LoadCredential=; change it there"}
+	case errors.Is(err, secrets.ErrNoDataKey):
+		status, e = http.StatusServiceUnavailable, Error{Code: CodeUnavailable, Message: err.Error(), Hint: "sudo hearthctl install"}
 	case errors.Is(err, secrets.ErrNotFound):
 		status, e = http.StatusNotFound, Error{Code: CodeNotFound, Message: fmt.Sprintf("secret %q not found", name), Hint: "hearthctl auth status"}
 	case errors.Is(err, runtime.ErrNoSecrets):

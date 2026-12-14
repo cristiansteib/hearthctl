@@ -38,7 +38,7 @@ type AuthCloudflareOutput struct {
 type AuthProviderStatus struct {
 	Provider    string   `json:"provider"`
 	Stored      bool     `json:"stored"`
-	Source      string   `json:"source,omitempty"` // file | systemd-credential
+	Source      string   `json:"source,omitempty"` // file (an encrypted <name>.enc)
 	Path        string   `json:"path,omitempty"`
 	Verified    bool     `json:"verified"`
 	VerifyError string   `json:"verifyError,omitempty"`
@@ -294,6 +294,7 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 		annotate(cf, "optional", true, "AuthCloudflareOutput"),
 		annotate(status, "optional", false, "AuthStatusOutput"),
 		annotate(remove, "optional", true, "AuthRemoveOutput"),
+		newRotateKeyCmd(e),
 	)
 	return g
 }

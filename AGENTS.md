@@ -22,12 +22,12 @@ User-facing details: [docs/agents.md](docs/agents.md) (JSON, exit codes, MCP) an
   retry. `edit` is interactive (humans only).
 - Run `hearthctl check ddns` before `hearthctl enable ddns`. It is a
   dry-run and changes nothing.
-- Never read files under `/var/lib/hearthctl/credentials` (or the old `/etc/hearthctl/credentials`). Never print, log, or echo a token.
+- Never read files under `/var/lib/hearthctl/credentials` or the data key in `/etc/hearthctl` (`credstore.encrypted/`, `data.key`). Never print, log, or echo a token.
   Store credentials with `hearthctl auth cloudflare --token-stdin`: it goes through the
   daemon, so it needs no `sudo` when your user is in the `hearthctl` group.
 - Permission model: the daemon runs as the unprivileged `hearthctl` user. Group
-  `hearthctl` members run every command without `sudo`. Only `install`, `uninstall` and
-  `self-update` need root; run without it they fail with `permission_denied` (exit 5)
+  `hearthctl` members run every command without `sudo`. Only `install`, `uninstall`,
+  `self-update` and `auth rotate-key` need root; run without it they fail with `permission_denied` (exit 5)
   and the hint `sudo hearthctl install` (or the matching command). Exit 5 on any other
   command means the user is not in the group: `sudo usermod -aG hearthctl <user>`, then
   log in again.
@@ -86,6 +86,16 @@ Rules:
   runner; never run it for real in tests.
 - Anything that stores a secret goes through the daemon API (`PUT /v1/secrets/{name}`),
   not the credentials directory. Secret values must never be logged or returned.
+- **Storage.** No database. Config and resource manifests are YAML. Every
+  machine-written state file is JSONC (`*.jsonc`, a leading `//` comment saying what it
+  is and that hearthctl rewrites it): encode with `jsonc.Marshal` and decode with
+  `jsonc.Unmarshal` (`internal/jsonc`), and write only through `internal/safefs`
+  (`Dir.WriteJSONC` / `Dir.WriteFile`: temp file, fsync, rename, dir fsync). Never
+  hand-roll a write.
+- **Secrets** live only in the encrypted store (`secrets.EncryptedStore`: `<name>.enc`,
+  AES-256-GCM under the data key). Never write a secret, or the data key, anywhere
+  else, and never put key material in argv, the environment, a log or a temp file;
+  pipe it to `systemd-creds` on stdin.
 - Edit the config with `config.Update` (node-level, keeps the comments `config init`
   wrote), not by decoding to `*Config` and calling `config.Save`. Both write mode 0660
   and keep the file's group, so a group member can save the config in the setgid

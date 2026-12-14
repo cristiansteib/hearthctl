@@ -2,7 +2,6 @@ package selfupdate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
 	"github.com/cristiansteib/hearthctl/internal/update"
@@ -32,7 +32,11 @@ const (
 	ReasonDryRun           = "DryRun"
 )
 
-const stateFile = "state.json"
+const (
+	stateFile   = "state.jsonc"
+	stateHeader = "hearthctl selfupdate controller state (release check ETag and last result).\n" +
+		"Written by the hearthctl daemon, which rewrites this file; safe to delete."
+)
 
 // staleRequestAge: a request for the latest version that is this old with no
 // result for it means the root helper did not run (path unit disabled or
@@ -48,7 +52,7 @@ type Details struct {
 	DevBuild         bool           `json:"devBuild"`
 	Auto             bool           `json:"auto"`
 	DryRun           bool           `json:"dryRun"`
-	Requested        string         `json:"requested,omitempty"` // pending request.json version
+	Requested        string         `json:"requested,omitempty"` // pending request.jsonc version
 	LastUpdateResult *update.Result `json:"lastUpdateResult,omitempty"`
 	BadVersions      []string       `json:"badVersions,omitempty"`
 }
@@ -72,7 +76,7 @@ type options struct {
 	now     func() time.Time
 	version func() string
 	jitter  func(time.Duration) time.Duration
-	// resultDir is where root writes result.json and bad-versions
+	// resultDir is where root writes result.jsonc and bad-versions.jsonc
 	// (default update.DefaultStateDir; the daemon can only read it).
 	resultDir update.Dir
 }
@@ -288,7 +292,7 @@ func (c *controller) loadState() state {
 		return s
 	}
 	if b, err := c.stateDir.ReadFile(stateFile, safefs.MaxSmallFile); err == nil {
-		_ = json.Unmarshal(b, &s)
+		_ = jsonc.Unmarshal(b, &s)
 	}
 	return s
 }
@@ -297,8 +301,11 @@ func (c *controller) saveState(s state) {
 	if c.deps.StateDir == "" {
 		return
 	}
-	b, _ := json.Marshal(s)
-	if err := c.stateDir.WriteFile(stateFile, b, 0o600); err != nil {
+	b, err := jsonc.Marshal(s, stateHeader)
+	if err == nil {
+		err = c.stateDir.WriteFile(stateFile, b, 0o600)
+	}
+	if err != nil {
 		c.deps.Log.Warn("cannot persist selfupdate state", "err", err)
 	}
 }

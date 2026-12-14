@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -99,7 +100,45 @@ func (e *cliEnv) paths() config.Paths {
 
 func (e *cliEnv) client() api.Client { return api.NewClient(e.paths().Socket) }
 
-func (e *cliEnv) store() secrets.Store { return secrets.NewFileStore(e.paths().Secrets) }
+// store is the encrypted secrets store at the configured path, with the data
+// key found by keyLoader.
+func (e *cliEnv) store() secrets.Store { return e.encryptedStore() }
+
+func (e *cliEnv) encryptedStore() *secrets.EncryptedStore {
+	return secrets.NewEncryptedStore(e.paths().Secrets, e.keyLoader())
+}
+
+// devPaths reports a development setup (HEARTHCTL_CONFIG or --config point
+// away from /etc/hearthctl): the data key then lives next to the config and
+// is created on first use.
+func (e *cliEnv) devPaths() bool { return e.paths().Config != config.DefaultConfigPath }
+
+// keyLoader finds the data key: $CREDENTIALS_DIRECTORY (the daemon under
+// systemd), else the sealed credential (root only: systemd-creds decrypt),
+// else the fallback key file, all below the config directory. Outside
+// development, root accepts key files owned by root or the service user only.
+func (e *cliEnv) keyLoader() *secrets.KeyLoader {
+	dev := e.devPaths()
+	l := &secrets.KeyLoader{
+		Files:          secrets.KeyFilesIn(filepath.Dir(e.paths().Config)),
+		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"),
+		CreatePlain:    dev,
+	}
+	if geteuid() == 0 {
+		l.Unseal = func(sealed []byte) ([]byte, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return unsealDataKey(ctx, pipeCommand, sealed)
+		}
+		if !dev {
+			l.TrustedUIDs = []int{0}
+			if uid, _, ok := serviceIDs(); ok {
+				l.TrustedUIDs = append(l.TrustedUIDs, uid)
+			}
+		}
+	}
+	return l
+}
 
 func (e *cliEnv) isTTY() bool {
 	f, ok := e.in.(*os.File)

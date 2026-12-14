@@ -30,7 +30,7 @@ UMask=0027
 # /run/hearthctl holds the control socket; systemd chowns it to User:Group.
 RuntimeDirectory=hearthctl
 RuntimeDirectoryMode=0750
-# /var/lib/hearthctl: status.json, event state, DNS zone-id cache, update
+# /var/lib/hearthctl: status.jsonc, event state, DNS zone-id cache, update
 # requests and credentials/ (0700, secrets stored through the daemon).
 StateDirectory=hearthctl
 StateDirectoryMode=0750

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cristiansteib/hearthctl/internal/config"
+	"github.com/cristiansteib/hearthctl/internal/jsonc"
 	"github.com/cristiansteib/hearthctl/internal/providers/cloudflare"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
@@ -363,12 +364,12 @@ func TestManagerStatusPersisted(t *testing.T) {
 	eventually(t, "Ready", func() bool { return e.status(t).Phase == PhaseReady })
 	e.stop()
 
-	data, err := os.ReadFile(filepath.Join(e.paths.State, "status.json"))
+	data, err := os.ReadFile(filepath.Join(e.paths.State, "status.jsonc"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var f statusFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	if err := jsonc.Unmarshal(data, &f); err != nil {
 		t.Fatal(err)
 	}
 	var det map[string]string
@@ -478,7 +479,7 @@ func TestManagerCountsReconcilesOK(t *testing.T) {
 }
 
 func TestManagerSecretsCap(t *testing.T) {
-	store := secrets.NewFileStore(filepath.Join(t.TempDir(), "creds"))
+	store := secrets.NewEncryptedStore(filepath.Join(t.TempDir(), "creds"), testKey(t))
 	e := startManagerWith(t, fakeCfg(false, "{}"), store)
 	for i := range MaxSecrets {
 		if _, err := e.m.PutSecret(fmt.Sprintf("s%02d", i), []byte("v")); err != nil {
@@ -518,7 +519,7 @@ func TestMemoryStatus(t *testing.T) {
 }
 
 func TestManagerSecretsTriggerReconcile(t *testing.T) {
-	store := secrets.NewFileStore(filepath.Join(t.TempDir(), "creds"))
+	store := secrets.NewEncryptedStore(filepath.Join(t.TempDir(), "creds"), testKey(t))
 	e := startManagerWith(t, fakeCfg(true, "{value: a}"), store)
 	eventually(t, "Ready", func() bool { return e.status(t).Phase == PhaseReady })
 	before, _ := fakeCalls()
@@ -677,7 +678,7 @@ func TestManagerCloudflareZones(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("HEARTHCTL_CLOUDFLARE_API_BASE", srv.URL)
 
-	store := secrets.NewFileStore(t.TempDir())
+	store := secrets.NewEncryptedStore(t.TempDir(), testKey(t))
 	e := startManagerWith(t, fakeCfg(false, "{}"), store)
 	if _, err := e.m.CloudflareZones(context.Background()); !errors.Is(err, secrets.ErrNotFound) {
 		t.Fatalf("no token: %v", err)
@@ -694,4 +695,13 @@ func TestManagerCloudflareZones(t *testing.T) {
 	if _, err := startManager(t, fakeCfg(false, "{}")).m.CloudflareZones(context.Background()); !errors.Is(err, ErrNoSecrets) {
 		t.Fatalf("no store: %v", err)
 	}
+}
+
+func testKey(t *testing.T) secrets.KeySource {
+	t.Helper()
+	k, err := secrets.NewDataKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return secrets.StaticKey(k)
 }

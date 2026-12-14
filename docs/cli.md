@@ -46,6 +46,7 @@ root.
 | `hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]` | store a Cloudflare token (through the daemon) |
 | `hearthctl auth status` | provider, whether a token is stored, its source, verification, and zones (never the token) |
 | `hearthctl auth remove cloudflare` | delete the stored token |
+| `sudo hearthctl auth rotate-key` | replace the data key and re-encrypt every stored secret (root; restarts the daemon) |
 | `hearthctl config path \| show \| validate \| init` | manage the config file |
 | `hearthctl tui` | interactive terminal UI |
 | `hearthctl install [--admin USER]... [--no-start]` | set up the system user, directories, binary, systemd units, and the agent skill for admins who use Claude Code (root) |
@@ -66,7 +67,7 @@ from help.
 | `Controller` | `ctl` | `controllers` | one per feature: `spec.enabled`, `spec.dryRun`, `spec.settings` (the controller's config spec, minus what other kinds own). Status: phase, conditions, last success, failures, details | apply/patch/edit; not creatable or deletable |
 | `DNSRecord` | `rec` | `dnsrecords` | a ddns record, named by its fqdn (`<fqdn>/AAAA` for an explicit AAAA next to an A of the same name). Spec: `zone` (empty: discovered), `type`, `proxied`, `ttl`, `create`. Status: current, desired, in sync, reason, record ID | yes |
 | `Event` | `ev` | `events` | what a controller did or noticed, newest first (from the daemon) | read-only |
-| `Secret` | `sec` | `secrets` | a stored credential: provider, present, source (file or systemd credential). Values are never shown; set one with `hearthctl auth cloudflare` | read-only |
+| `Secret` | `sec` | `secrets` | a stored credential: provider, present, source (`file`: an encrypted `<name>.enc`). Values are never shown; set one with `hearthctl auth cloudflare` | read-only |
 
 ```sh
 hearthctl get rec                                   # NAME STATUS ZONE TYPE CURRENT

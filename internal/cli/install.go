@@ -24,6 +24,7 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/config"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
+	"github.com/cristiansteib/hearthctl/internal/secrets"
 	"github.com/cristiansteib/hearthctl/internal/update"
 )
 
@@ -38,10 +39,17 @@ const (
 	installUnitDir        = "/etc/systemd/system"
 	installConfigDir      = "/etc/hearthctl"
 	installCredsDir       = config.DefaultSecretsDir // /var/lib/hearthctl/credentials
-	legacyCredsDir        = "/etc/hearthctl/credentials"
 	installStateDir       = "/var/lib/hearthctl"
 	installUpdateDir      = update.DefaultRequestDir // /var/lib/hearthctl/update (daemon-owned)
 	installUpdateStateDir = update.DefaultStateDir   // /var/lib/hearthctl-update (root-only)
+
+	// Data key: sealed credential (root:root 0600 in a root:root 0700 credstore)
+	// or the fallback key file (hearthctl:hearthctl 0400), both in /etc/hearthctl,
+	// and the drop-in that hands it to the daemon as a systemd credential.
+	installCredstoreDir = installConfigDir + "/" + secrets.SealedDirName
+	installSealedKey    = installCredstoreDir + "/" + secrets.DataKeyName
+	installPlainKey     = installConfigDir + "/" + secrets.PlainKeyName
+	dataKeyDropIn       = installUnitDir + "/hearthctl.service.d/data-key.conf"
 
 	daemonUnit     = "hearthctl.service"
 	updatePathUnit = "hearthctl-update.path"
@@ -86,6 +94,10 @@ type Installer struct {
 
 	// Run executes a command (name + explicit args) and returns its combined output.
 	Run func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// Pipe executes a command with stdin and returns its stdout only (stderr
+	// goes into the error). Key material only ever travels through it, never
+	// through argv, the environment or a temp file.
+	Pipe func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error)
 	// Has reports whether a command is available.
 	Has func(name string) bool
 
@@ -109,7 +121,8 @@ func newSystemInstaller(version string) *Installer {
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return osexec.CommandContext(ctx, name, args...).CombinedOutput()
 		},
-		Has: func(name string) bool { _, err := osexec.LookPath(name); return err == nil },
+		Pipe: pipeCommand,
+		Has:  func(name string) bool { _, err := osexec.LookPath(name); return err == nil },
 		LookupUser: func(name string) (int, int, bool) {
 			u, err := user.Lookup(name)
 			if err != nil {
@@ -247,7 +260,14 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 		return nil, err
 	}
 
-	// 5. units
+	// 5. data key (sealed with systemd-creds, else a key file)
+	keyAct, sealed, err := in.ensureDataKey(ctx, svcUID, svcGID)
+	if err != nil {
+		return nil, err
+	}
+	steps.add(keyAct)
+
+	// 6. units (+ the drop-in that loads the data key)
 	unitsChanged := false
 	names, err := unitNames()
 	if err != nil {
@@ -261,6 +281,12 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 		steps.add(a)
 		unitsChanged = unitsChanged || a.Changed
 	}
+	a, err = in.ensureDataKeyDropIn(sealed)
+	if err != nil {
+		return nil, err
+	}
+	steps.add(a)
+	unitsChanged = unitsChanged || a.Changed
 
 	const journalHint = "check `journalctl -u hearthctl`"
 	systemctl := func(hint string, args ...string) error {
@@ -305,7 +331,7 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 		out.Started = true
 	}
 
-	// 6. agent skill for admins who use Claude Code (never written as root).
+	// 7. agent skill for admins who use Claude Code (never written as root).
 	for _, adm := range admins {
 		steps.add(in.ensureAgentSkill(ctx, adm))
 	}
@@ -480,9 +506,9 @@ func (in *Installer) writeRoot(path string, data []byte, mode os.FileMode) error
 	return safefs.WriteFileAtomic(path, data, mode, func(f *os.File) error { return in.Chown(f, 0, 0) })
 }
 
-// ensureLayout creates or fixes every directory, migrates credentials from
-// the old location and fixes the config, all symlink-safe. It returns the
-// actions done so far, also on error.
+// ensureLayout creates or fixes every directory, the credentials' ownership
+// and the config, all symlink-safe. It returns the actions done so far, also
+// on error.
 func (in *Installer) ensureLayout(svcUID, svcGID int) (acts []InstallAction, err error) {
 	var closers []*safefs.Dir
 	defer func() {
@@ -517,7 +543,6 @@ func (in *Installer) ensureLayout(svcUID, svcGID int) (acts []InstallAction, err
 		return acts, err
 	}
 	for _, f := range []func() (InstallAction, error){
-		func() (InstallAction, error) { return in.migrateCredentials(etc, creds, svcUID, svcGID) },
 		func() (InstallAction, error) { return in.ensureCredsOwnership(creds, svcUID, svcGID) },
 		func() (InstallAction, error) { return in.ensureConfig(etc, svcGID) },
 	} {
@@ -569,77 +594,6 @@ func (in *Installer) ensureSubDir(parent *safefs.Dir, path string, uid, gid int,
 		return nil, act, err
 	}
 	return d, act, nil
-}
-
-// migrateCredentials moves regular files from the old, group-writable
-// location /etc/hearthctl/credentials into the daemon's credentials dir and
-// removes the old directory once it is empty. A name already present in the
-// new directory wins; the old copy is left in place and reported.
-func (in *Installer) migrateCredentials(etc, creds *safefs.Dir, uid, gid int) (InstallAction, error) {
-	act := InstallAction{Step: "credentials-migrate", Target: legacyCredsDir}
-	old, err := etc.OpenDir(filepath.Base(legacyCredsDir))
-	if errors.Is(err, fs.ErrNotExist) {
-		return act, nil
-	}
-	if err != nil {
-		return act, err
-	}
-	defer old.Close()
-	names, err := old.Names()
-	if err != nil {
-		return act, err
-	}
-	slices.Sort(names)
-	moved, kept := 0, 0
-	for _, n := range names {
-		info, err := old.Lstat(n)
-		if err != nil {
-			return act, err
-		}
-		if !info.IsRegular() {
-			return act, &safefs.UnsafeError{Path: filepath.Join(old.Name(), n), Reason: "is not a regular file"}
-		}
-		if strings.HasPrefix(n, ".") { // leftover temp file of an interrupted write
-			if err := old.Remove(n); err != nil {
-				return act, err
-			}
-			act.Changed = true
-			continue
-		}
-		if _, err := creds.Lstat(n); err == nil {
-			kept++
-			continue
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return act, err
-		}
-		data, err := old.ReadFile(n, safefs.MaxSmallFile)
-		if err != nil {
-			return act, err
-		}
-		if err := creds.WriteFile(n, data, 0o600, func(f *os.File) error { return in.Chown(f, uid, gid) }); err != nil {
-			return act, err
-		}
-		if err := old.Remove(n); err != nil {
-			return act, err
-		}
-		moved++
-		act.Changed = true
-	}
-	var details []string
-	if moved > 0 {
-		details = append(details, fmt.Sprintf("moved %d file(s) to %s", moved, installCredsDir))
-	}
-	if kept > 0 {
-		details = append(details, fmt.Sprintf("%d file(s) left in place: already present in %s; compare and remove them by hand", kept, installCredsDir))
-	} else {
-		if err := etc.RemoveDir(filepath.Base(legacyCredsDir)); err != nil {
-			return act, err
-		}
-		act.Changed = true
-		details = append(details, "removed the old directory")
-	}
-	act.Detail = strings.Join(details, "; ")
-	return act, nil
 }
 
 // ensureCredsOwnership hands credential files (e.g. written by root while the
@@ -711,6 +665,14 @@ func unitNames() ([]string, error) {
 	return names, nil
 }
 
+func unitPaths(names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = filepath.Join(installUnitDir, n)
+	}
+	return out
+}
+
 func (in *Installer) ensureUnit(name string) (InstallAction, error) {
 	act := InstallAction{Step: "unit", Target: filepath.Join(installUnitDir, name)}
 	want, err := deploy.Systemd.ReadFile("systemd/" + name)
@@ -755,8 +717,7 @@ func (in *Installer) Uninstall(ctx context.Context, purge bool) (*UninstallOutpu
 		steps.add(InstallAction{Step: "stop", Target: daemonUnit + " " + updatePathUnit})
 	}
 	removed := false
-	for _, n := range names {
-		target := filepath.Join(installUnitDir, n)
+	for _, target := range append(unitPaths(names), dataKeyDropIn) {
 		ch, err := removeIfExists(in.p(target))
 		if err != nil {
 			return nil, err
@@ -764,6 +725,7 @@ func (in *Installer) Uninstall(ctx context.Context, purge bool) (*UninstallOutpu
 		removed = removed || ch
 		steps.add(InstallAction{Step: "unit", Target: target, Changed: ch})
 	}
+	_ = os.Remove(in.p(filepath.Dir(dataKeyDropIn))) // only if empty: an admin's own drop-ins stay
 	if removed && in.Has("systemctl") {
 		if err := in.run(ctx, "systemctl", "daemon-reload"); err != nil {
 			return nil, newErr(api.CodeInternal, "", "%v", err)
@@ -916,7 +878,7 @@ func newUninstallCmd(e *cliEnv) *cobra.Command {
 			})
 		}),
 	}
-	cmd.Flags().BoolVar(&purge, "purge", false, "also remove /etc/hearthctl (config), /var/lib/hearthctl (state and credentials), /var/lib/hearthctl-update and the hearthctl user and group")
+	cmd.Flags().BoolVar(&purge, "purge", false, "also remove /etc/hearthctl (config and the data key), /var/lib/hearthctl (state and encrypted credentials), /var/lib/hearthctl-update and the hearthctl user and group")
 	return annotate(cmd, "no", true, "UninstallOutput")
 }
 

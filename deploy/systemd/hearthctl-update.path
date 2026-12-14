@@ -5,7 +5,7 @@ Documentation=https://github.com/cristiansteib/hearthctl
 [Path]
 # The unprivileged daemon drops this file when a newer release is available;
 # hearthctl-update.service (root) then performs the verified update.
-PathModified=/var/lib/hearthctl/update/request.json
+PathModified=/var/lib/hearthctl/update/request.jsonc
 Unit=hearthctl-update.service
 
 [Install]

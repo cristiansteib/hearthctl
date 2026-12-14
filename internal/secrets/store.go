@@ -1,10 +1,14 @@
-// Package secrets stores credentials (e.g. Cloudflare API tokens) on disk.
+// Package secrets stores credentials (e.g. Cloudflare API tokens) on disk,
+// encrypted at rest.
 //
-// Layout: <dir>/<name> with mode 0600, <dir> itself 0700, writes are atomic
-// (temp file + fsync + rename). When running under systemd with
-// LoadCredential=, $CREDENTIALS_DIRECTORY is consulted first (read-only).
-// Secret values must never be logged or returned by the API/CLI; only
-// metadata (Info) is exposed.
+// Layout: <dir>/<name>.enc (mode 0600, <dir> 0700), each an AES-256-GCM
+// envelope (see envelope.go) under a 32-byte data key that never lives next
+// to the files: under systemd the daemon reads it from
+// $CREDENTIALS_DIRECTORY/hearthctl-data-key (LoadCredentialEncrypted= or
+// LoadCredential=), root unseals it with systemd-creds or reads the fallback
+// key file (KeyLoader). Writes are atomic (temp file + fsync + rename + dir
+// fsync, internal/safefs). Secret values must never be logged or returned by
+// the API/CLI; only metadata (Info) is exposed.
 package secrets
 
 import (
@@ -21,7 +25,7 @@ var ErrNotFound = errors.New("secret not found")
 
 type Info struct {
 	Name     string    `json:"name"`
-	Source   string    `json:"source"` // "file" or "systemd-credential"
+	Source   string    `json:"source"` // "file" (an encrypted <name>.enc)
 	Path     string    `json:"path"`
 	Modified time.Time `json:"modified"`
 }

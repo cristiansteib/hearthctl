@@ -38,6 +38,10 @@ mkdir -p .dev/state .dev/credentials
 ./bin/hearthctl status          # terminal 2
 ```
 
+Secrets are encrypted here too. Outside `/etc/hearthctl` there is no sealed key, so
+the first use creates a plain development key next to the config
+(`.dev/data.key`, 0400); delete it together with `.dev/credentials` to start over.
+
 ## End-to-end test
 
 `make e2e` runs the full install, ddns and self-update flow in a systemd Docker

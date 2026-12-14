@@ -64,5 +64,9 @@ for _ in $(seq 1 30); do
 	sleep 1
 done
 echo "systemd: $s"
+# Docker leaves / with private mount propagation; systemd on a real host boots with
+# it shared. systemd mounts each service's $CREDENTIALS_DIRECTORY (LoadCredential*=)
+# from a helper namespace, which only reaches the service when propagation is shared.
+docker exec "$NAME" mount --make-rshared /
 
 docker exec "$NAME" bash /e2e/scenario.sh
