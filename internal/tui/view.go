@@ -105,7 +105,12 @@ func (m *Model) daemonState() string {
 	if !m.health.StartedAt.IsZero() {
 		up += " " + dur(m.now().Sub(m.health.StartedAt))
 	}
-	return st.ok.Render(up)
+	out := st.ok.Render(up)
+	if p := m.health.Process; p != nil {
+		out += "   " + st.smoke.Render("cpu ") + st.text.Render(resources.Percent(p.CPUPercent)) +
+			"   " + st.smoke.Render("mem ") + st.text.Render(resources.Bytes(p.MemoryBytes))
+	}
+	return out
 }
 
 // contextLine is the one-line header used on short or narrow screens.

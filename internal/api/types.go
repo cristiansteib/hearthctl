@@ -56,6 +56,8 @@ type Health struct {
 	SystemdNotify bool      `json:"systemdNotify"` // running under systemd Type=notify
 	// ReconcilesOK counts successful reconciles (any controller) since daemon start.
 	ReconcilesOK int64 `json:"reconcilesOK"`
+	// Process is the daemon process's own CPU and memory use, with peaks.
+	Process *runtime.ProcessStats `json:"process,omitempty"`
 }
 
 type ReconcileRequest struct {

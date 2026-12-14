@@ -96,6 +96,10 @@ func newFakeStore() *fakeStore {
 				Columns: []resources.Column{
 					{Name: "Name", MinWidth: 12, Value: name},
 					{Name: "Status", MinWidth: 9, Value: st("phase"), Health: phaseHealth},
+					{Name: "CPU", Priority: 1, MinWidth: 5, Value: st("cpu")},
+					{Name: "CPU peak", Priority: 2, MinWidth: 8, Value: st("cpuPeak")},
+					{Name: "Memory", Priority: 1, MinWidth: 6, Value: st("mem")},
+					{Name: "Mem peak", Priority: 2, MinWidth: 8, Value: st("memPeak")},
 					{Name: "Enabled", Priority: 1, MinWidth: 7, Value: sp("enabled")},
 					{Name: "Message", Priority: 4, MinWidth: 20, Value: st("message")},
 				}},
@@ -124,11 +128,15 @@ func newFakeStore() *fakeStore {
 		},
 		objs: map[string][]resources.Object{},
 	}
-	ctl := func(n, phase string, enabled bool) resources.Object {
+	ctl := func(n, phase string, enabled bool, cpu, cpuPeak, mem, memPeak string) resources.Object {
 		return resources.Object{APIVersion: resources.APIVersion, Kind: resources.KindController, Metadata: resources.Metadata{Name: n},
-			Spec: node(fmt.Sprintf("enabled: %v\ndryRun: false\n", enabled)), Status: map[string]string{"phase": phase}}
+			Spec:   node(fmt.Sprintf("enabled: %v\ndryRun: false\n", enabled)),
+			Status: map[string]string{"phase": phase, "cpu": cpu, "cpuPeak": cpuPeak, "mem": mem, "memPeak": memPeak}}
 	}
-	f.objs[resources.KindController] = []resources.Object{ctl("ddns", "Ready", true), ctl("selfupdate", "Ready", true)}
+	f.objs[resources.KindController] = []resources.Object{
+		ctl("ddns", "Ready", true, "0.4%", "3.1%", "9.8Mi", "12Mi"),
+		ctl("selfupdate", "Ready", true, "0.0%", "1.2%", "8.1Mi", "8.9Mi"),
+	}
 	rec := func(n, typ, zone, cur, sync, age string) resources.Object {
 		return resources.Object{APIVersion: resources.APIVersion, Kind: resources.KindDNSRecord,
 			Metadata: resources.Metadata{Name: n, Owner: "ddns"},
@@ -263,7 +271,8 @@ func (f *fakeClient) Health(context.Context) (api.Health, error) {
 	if f.err != nil {
 		return api.Health{}, f.err
 	}
-	return api.Health{Status: "ok", Version: "test", StartedAt: f.started}, nil
+	return api.Health{Status: "ok", Version: "test", StartedAt: f.started,
+		Process: &runtime.ProcessStats{PID: 100, CPUPercent: 0.2, CPUPeakPercent: 2.5, MemoryBytes: 14 << 20, MemoryPeakBytes: 16 << 20}}, nil
 }
 
 func (f *fakeClient) ListControllers(context.Context) ([]runtime.ControllerStatus, error) {

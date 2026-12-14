@@ -30,6 +30,8 @@ type fakeSpec struct {
 	Panic   bool   `yaml:"panic"`
 	Warn    bool   `yaml:"warn"`    // fail after recording its own Warning event
 	RetryMs int    `yaml:"retryMs"` // with fail: error carries this Retry-After hint
+	Exit    bool   `yaml:"exit"`    // exit the process (controller host tests)
+	Hang    bool   `yaml:"hang"`    // block, ignoring cancellation (controller host tests)
 }
 
 // fakeLog records reconciles across controller instances (tests are sequential).
@@ -92,6 +94,12 @@ func (c *fakeCtrl) Reconcile(ctx context.Context, req Request) (Result, error) {
 	if c.spec.Panic {
 		panic("boom")
 	}
+	if c.spec.Exit {
+		os.Exit(3)
+	}
+	if c.spec.Hang {
+		time.Sleep(time.Hour)
+	}
 	if c.spec.Warn {
 		c.deps.Status.Event(EventWarning, "NoCredentials", "synthetic own warning")
 		return Result{}, errors.New("synthetic own warning")
@@ -130,13 +138,18 @@ func startManager(t *testing.T, cfg string) *testEnv { return startManagerWith(t
 
 func startManagerWith(t *testing.T, cfg string, store secrets.Store) *testEnv {
 	t.Helper()
+	return startManagerOpts(t, cfg, store, nil)
+}
+
+func startManagerOpts(t *testing.T, cfg string, store secrets.Store, spawn SpawnFunc) *testEnv {
+	t.Helper()
 	resetFake()
 	dir := t.TempDir()
 	paths := config.Paths{Config: filepath.Join(dir, "etc", "config.yaml"), State: filepath.Join(dir, "state"), Socket: filepath.Join(dir, "s.sock")}
 	os.MkdirAll(filepath.Dir(paths.Config), 0o755)
 	writeCfg(t, paths.Config, cfg)
 
-	m := NewManager(ManagerOptions{Paths: paths, Secrets: store, Log: slog.New(slog.DiscardHandler)})
+	m := NewManager(ManagerOptions{Paths: paths, Secrets: store, Log: slog.New(slog.DiscardHandler), Spawn: spawn})
 	m.tun.queue = queueConfig{BaseBackoff: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond, Factor: 2}
 	m.tun.persistDebounce = 10 * time.Millisecond
 	m.tun.stopTimeout = time.Second

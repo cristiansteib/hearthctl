@@ -27,6 +27,7 @@ public IP). Next: **backups**. Features are opt-in; a disabled controller costs 
 
 ```
 hearthctl daemon        # controller manager, run by systemd (Type=notify, watchdog)
+  hearthctl controller-host <name>   # one child process per enabled controller
 hearthctl <command>     # CLI, talks to daemon over Unix socket, edits config file
 hearthctl tui           # TUI (Bubble Tea), a client of the same API + config
 ```
@@ -90,6 +91,28 @@ Use `log/slog` for logging; stdlib `net/http` for HTTP.
   `lastFullVerify` and `fastPath`) does not cause a write; the final flush at
   shutdown writes them. An idle, in-sync daemon writes nothing. Events: ring
   buffer of 200, also logged.
+- Process isolation: every enabled controller runs in its own child process,
+  the same binary re-executed from `/proc/self/exe` (so it always matches the
+  running daemon, even after a self-update replaced the file) as the hidden
+  `hearthctl controller-host <name>`. The manager is unchanged: it drives a
+  proxy `Controller` (`runtime/remote.go`) that forwards `Configure` and
+  `Reconcile` over the child's stdin/stdout as JSON lines; the child
+  (`runtime/host.go`) runs the controller's own sources and sends status
+  (conditions, details, events) and source events back, always before the reply
+  to the call that caused them. Retry-After hints and cancellation cross the
+  boundary. A crash is contained: the daemon records `ProcessExited`, reconciles
+  at once in a new process (queue backoff paces a crash loop) and counts the
+  restart. A child that ignores a cancel for 5s is killed (`ProcessKilled`).
+  Children die with the daemon (`PR_SET_PDEATHSIG`), ignore systemd's stop
+  signal (the daemon ends them in order by closing stdin) and log to the
+  journal through the daemon's stderr. A spec change is applied in the running
+  process; only dry-run changes restart it. `check` runs in a throwaway child.
+- Metrics: the daemon samples each child's `/proc/<pid>/stat` and `status` every
+  2s: CPU (% of one core) and resident memory, with peaks since the daemon
+  started (the kernel's `VmHWM` for memory), CPU seconds and restarts. They are
+  in `status.process` of each Controller, the `CPU`/`Memory` columns of
+  `get ctl` and the TUI, and (for the daemon process itself) `Health.process`.
+  Never persisted.
 - Watchdog: a supervisor goroutine pings `WATCHDOG=1` only while the manager's
   main loop and every worker are responsive (each worker heartbeats; a worker
   stuck in Reconcile past its timeout+grace makes the daemon stop pinging →
@@ -407,7 +430,7 @@ removes them with `/etc/hearthctl` and `/var/lib/hearthctl`.
 `StartLimitIntervalSec=0`, `RuntimeDirectory=hearthctl` (socket), `StateDirectory=hearthctl`,
 hardening: `NoNewPrivileges`, `ProtectSystem=strict`,
 `ProtectHome=read-only`, `PrivateTmp`, `ProtectKernelTunables/Modules`,
-`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `MemoryMax=128M`.
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `MemoryMax=192M` (daemon plus controller processes).
 Runs as root with `Group=hearthctl` (so /run/hearthctl and the 0660 socket are group-accessible) for now (future backups need broad read access); capabilities
 bounded to none (`CapabilityBoundingSet=` empty; revisit for backups, which will
 need CAP_DAC_READ_SEARCH). Socket group `hearthctl` so a non-root admin can use the CLI.

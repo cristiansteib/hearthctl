@@ -64,7 +64,7 @@ from help.
 
 | Kind | Short | Plural | What it is | Writable |
 |---|---|---|---|---|
-| `Controller` | `ctl` | `controllers` | one per feature: `spec.enabled`, `spec.dryRun`, `spec.settings` (the controller's config spec, minus what other kinds own). Status: phase, conditions, last success, failures, details | apply/patch/edit; not creatable or deletable |
+| `Controller` | `ctl` | `controllers` | one per feature, each running in its own process: `spec.enabled`, `spec.dryRun`, `spec.settings` (the controller's config spec, minus what other kinds own). Status: phase, conditions, last success, failures, `process` (pid, CPU and memory with peaks, restarts), details | apply/patch/edit; not creatable or deletable |
 | `DNSRecord` | `rec` | `dnsrecords` | a ddns record, named by its fqdn (`<fqdn>/AAAA` for an explicit AAAA next to an A of the same name). Spec: `zone` (empty: discovered), `type`, `proxied`, `ttl`, `create`. Status: current, desired, in sync, reason, record ID | yes |
 | `Event` | `ev` | `events` | what a controller did or noticed, newest first (from the daemon) | read-only |
 | `Secret` | `sec` | `secrets` | a stored credential: provider, present, source (`file`: an encrypted `<name>.enc`). Values are never shown; set one with `hearthctl auth cloudflare` | read-only |

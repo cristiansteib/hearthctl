@@ -211,9 +211,27 @@ as_alice "hearthctl create rec vpn.example.com --dry-run --json" | json 'd["resu
 as_alice "hearthctl get events -o json" | json 'len(d["items"])>0 and all(i["kind"]=="Event" for i in d["items"])' | grep -x True >/dev/null && ok "get events lists daemon events" || fail "get events"
 as_alice "hearthctl get ctl/ddns -o json" | json 'd["status"]["phase"]' | grep -x Ready >/dev/null && ok "get ctl/ddns: Ready" || fail "get ctl/ddns"
 
+log "controller processes"
+ctl_pid() { as_alice "hearthctl get ctl/$1 -o json" | json 'd["status"]["process"]["pid"]'; }
+cpid=$(ctl_pid ddns)
+[ -n "$cpid" ] && [ "$cpid" != "$(daemon_pid)" ] && tr '\0' ' ' </proc/"$cpid"/cmdline | grep -q "controller-host ddns" && ok "ddns runs in its own process ($cpid)" || fail "ddns process: $cpid"
+[ "$(awk '{print $4}' /proc/"$cpid"/stat)" = "$(daemon_pid)" ] && ok "  child of the daemon" || fail "parent of $cpid"
+[ "$(stat -c %U /proc/"$cpid")" = hearthctl ] && ok "  runs as hearthctl" || fail "owner of $cpid"
+[ "$(ctl_pid selfupdate)" != "$cpid" ] && ok "  selfupdate has a process of its own" || fail "shared process"
+wait_for 10 "  memory and peak reported" bash -c "su - alice -c 'hearthctl get ctl/ddns -o json' | python3 -c 'import json,sys; p=json.load(sys.stdin)[\"status\"][\"process\"]; sys.exit(0 if p[\"memoryBytes\"]>0 and p[\"memoryPeakBytes\"]>=p[\"memoryBytes\"] else 1)'"
+as_alice "hearthctl get ctl" | head -1 | grep -q "CPU .*MEMORY" && ok "  get ctl shows CPU and memory columns" || fail "columns: $(as_alice 'hearthctl get ctl' | head -1)"
+dpid=$(daemon_pid)
+kill -9 "$cpid"
+wait_for 20 "crashed controller restarted in a new process" bash -c "p=\$(su - alice -c 'hearthctl get ctl/ddns -o json' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"status\"].get(\"process\",{}).get(\"pid\",0))'); [ \"\$p\" != 0 ] && [ \"\$p\" != $cpid ]"
+systemctl is-active -q hearthctl && [ "$(daemon_pid)" = "$dpid" ] && ok "  daemon unaffected (no restart)" || fail "daemon restarted after a controller crash"
+as_alice "hearthctl get ev" | grep -q ProcessExited && ok "  ProcessExited event recorded" || fail "no ProcessExited event"
+wait_for 30 "  ddns Ready again" bash -c "su - alice -c 'hearthctl status --check' >/dev/null"
+
 log "self-healing"
 pid=$(daemon_pid)
+cpid=$(ctl_pid ddns)
 kill -9 "$pid"
+wait_for 10 "controller processes die with the daemon" bash -c "! kill -0 $cpid"
 wait_for 20 "restarted after SIGKILL" bash -c "p=\$(systemctl show -p MainPID --value hearthctl); [ \"\$p\" != 0 ] && [ \"\$p\" != $pid ] && systemctl is-active -q hearthctl"
 pid=$(daemon_pid)
 kill -STOP "$pid"

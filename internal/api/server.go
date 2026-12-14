@@ -191,6 +191,7 @@ func (s *Server) healthDoc() Health {
 		Status: "ok", Version: s.version, StartedAt: h.StartedAt, ConfigPath: h.ConfigPath,
 		ConfigLoaded: h.ConfigLoaded, ConfigError: h.ConfigError, DryRun: h.DryRun,
 		Controllers: h.Running, SystemdNotify: h.SystemdNotify, ReconcilesOK: h.ReconcilesOK,
+		Process: h.Process,
 	}
 	if h.ConfigError != "" {
 		out.Status = "degraded"

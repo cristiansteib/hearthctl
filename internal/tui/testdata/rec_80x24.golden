@@ -1,6 +1,6 @@
  Host:        raspberrypi                    <1> controllers   <:> command     ◝
  Version:     v0.1.0                         <2> DNS records   </> filter     
- Daemon:      up 3h                          <3> events        <?> help       
+ Daemon:      up 3h   cpu 0.2%   mem 14Mi    <3> events        <?> help       
  Public IP:   198.51.100.20                  <4> secrets       <q> quit       
  Controllers: ddns Ready  selfupdate Ready                     <d> describe   
 ┌───────────────────────────── DNSRecords(all)[3] ─────────────────────────────┐

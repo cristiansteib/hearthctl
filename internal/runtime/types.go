@@ -170,6 +170,9 @@ type ControllerStatus struct {
 	NextReconcileTime   *time.Time  `json:"nextReconcileTime,omitempty"`
 	// Details is controller-specific observed state (e.g. ddns records).
 	Details json.RawMessage `json:"details,omitempty"`
+	// Process is the controller process's CPU and memory use, with peaks,
+	// while it runs in its own process (never persisted).
+	Process *ProcessStats `json:"process,omitempty"`
 }
 
 // StatusRecorder is how a controller reports observed state. Safe for

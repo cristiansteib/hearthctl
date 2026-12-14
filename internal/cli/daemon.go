@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	execpkg "os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -72,7 +73,9 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 	if err != nil {
 		return err
 	}
-	log := slog.New(slog.NewJSONHandler(e.err, &slog.HandlerOptions{Level: level}))
+	lv := new(slog.LevelVar)
+	lv.Set(level)
+	log := slog.New(slog.NewJSONHandler(e.err, &slog.HandlerOptions{Level: lv}))
 
 	if e2eCrashDaemon == "1" {
 		log.Error("e2e crash hook")
@@ -92,6 +95,7 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 	}
 	mgr := runtime.NewManager(runtime.ManagerOptions{
 		Paths: paths, Secrets: store, Log: log, DryRun: dry, Version: e.version,
+		LogLevel: lv, Spawn: e.spawnController,
 	})
 	srv := api.NewServer(paths.Socket, mgr, e.version, log)
 
@@ -142,6 +146,47 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 		}
 	}
 	return firstErr
+}
+
+// spawnController runs a controller in its own process: this same binary
+// as `hearthctl controller-host <name>`. /proc/self/exe is the running
+// binary even after a self-update replaced the file on disk, so the parent
+// and its controllers always speak the same protocol.
+func (e *cliEnv) spawnController(name string) *execpkg.Cmd {
+	exe := "/proc/self/exe"
+	if _, err := os.Stat(exe); err != nil {
+		if p, err := os.Executable(); err == nil {
+			exe = p
+		}
+	}
+	args := []string{"controller-host", name}
+	if e.configFlag != "" {
+		args = append([]string{"--config", e.configFlag}, args...)
+	}
+	cmd := execpkg.Command(exe, args...)
+	cmd.Stderr = e.err
+	return cmd
+}
+
+func newControllerHostCmd(e *cliEnv) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:    "controller-host NAME",
+		Short:  "Run one controller for the daemon (started by the daemon, never by hand)",
+		Args:   cobra.ExactArgs(1),
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// The daemon ends this process by closing stdin (or the kernel
+			// kills it when the daemon dies). systemd's stop signal reaches the
+			// whole cgroup; ignoring it lets the daemon stop controllers in order.
+			signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			out := os.Stdout
+			os.Stdout = os.Stderr // stray prints must never corrupt the protocol
+			return runtime.ServeHost(context.Background(), runtime.HostOptions{
+				In: os.Stdin, Out: out, Log: e.err, Secrets: e.store(),
+			})
+		},
+	}
+	return annotate(cmd, "no", false, "")
 }
 
 // waitDaemonUp waits until the manager has loaded config and the API socket accepts connections.

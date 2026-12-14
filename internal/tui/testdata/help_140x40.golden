@@ -1,6 +1,6 @@
  Host:        raspberrypi                    <1> controllers   <esc> back                                      ╻ ╻┏━╸┏━┓┏━┓╺┳╸╻ ╻┏━╸╺┳╸╻   ◝
  Version:     v0.1.0                         <2> DNS records   <:>   command                                   ┣━┫┣╸ ┣━┫┣┳┛ ┃ ┣━┫┃   ┃ ┃  
- Daemon:      up 3h                          <3> events                                                        ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
+ Daemon:      up 3h   cpu 0.2%   mem 14Mi    <3> events                                                        ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
  Public IP:   198.51.100.20                  <4> secrets                                                                                  
  Controllers: ddns Ready  selfupdate Ready                                                                                                
 ┌────────────────────────────────────────────────────────────────── Help ──────────────────────────────────────────────────────────────────┐

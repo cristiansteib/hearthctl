@@ -206,6 +206,7 @@ func newRoot(e *cliEnv) *cobra.Command {
 
 	daemon := newDaemonCmd(e)
 	daemon.Hidden = true // run by systemd
+	root.AddCommand(newControllerHostCmd(e))
 	root.AddCommand(
 		// kubectl-style resource verbs
 		newGetCmd(e), newDescribeCmd(e), newCreateCmd(e), newApplyCmd(e), newPatchCmd(e), newEditCmd(e),

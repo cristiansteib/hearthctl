@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/cristiansteib/hearthctl/internal/config"
+	"github.com/cristiansteib/hearthctl/internal/procstat"
 	"github.com/cristiansteib/hearthctl/internal/providers/cloudflare"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 	"github.com/cristiansteib/hearthctl/internal/systemd"
@@ -52,6 +54,9 @@ type ManagerOptions struct {
 	Version string
 	// LogLevel, if set, is updated from daemon.logLevel on every (re)load.
 	LogLevel *slog.LevelVar
+	// Spawn, if set, runs every controller in its own process started by it
+	// (see remote.go). Nil runs controllers in-process (tests, `check`).
+	Spawn SpawnFunc
 }
 
 // HealthInfo is the API-agnostic daemon health; api.Server maps it to api.Health.
@@ -65,6 +70,9 @@ type HealthInfo struct {
 	ConfigPath    string
 	// ReconcilesOK counts successful reconciles (any controller) since start.
 	ReconcilesOK int64
+	// Process is the daemon process's own CPU and memory use (not its
+	// controller processes), when /proc is readable.
+	Process *ProcessStats
 }
 
 // tunables are unexported knobs, overridden by tests.
@@ -79,6 +87,7 @@ type tunables struct {
 	stopTimeout      time.Duration
 	persistDebounce  time.Duration
 	defaultResync    time.Duration
+	processGrace     time.Duration // a controller process's time to answer a cancel or exit
 }
 
 func defaultTunables() tunables {
@@ -93,6 +102,7 @@ func defaultTunables() tunables {
 		stopTimeout:      10 * time.Second,
 		persistDebounce:  time.Second,
 		defaultResync:    5 * time.Minute,
+		processGrace:     5 * time.Second,
 	}
 }
 
@@ -122,6 +132,7 @@ type Manager struct {
 	monoBase  time.Time    // carries a monotonic reading; immune to wall-clock steps
 	monoNow   func() time.Duration
 	reconcOK  atomic.Int64
+	self      procstat.Tracker
 	putMu     sync.Mutex // serializes PutSecret (cap check + write)
 	reloadReq chan chan error
 	fsChange  chan struct{}
@@ -211,6 +222,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.sdNotify.Store(sent)
 
 	bg.Go(func() { m.watchdog(ctx) })
+	bg.Go(func() { m.sampleSelf(ctx) })
 	bg.Go(func() {
 		supervise(ctx, m.log, "config-watch", m.tun.sourceBackoff, m.tun.sourceBackoffMax, func(ctx context.Context) error {
 			return config.Watch(ctx, m.opts.Paths.Config, func() {
@@ -388,10 +400,17 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 	log.Info("controller started", "dryRun", dry)
 }
 
-// instantiate builds a controller with reg's factory and configures it from cc.
+// instantiate builds a controller with reg's factory, or a process proxy
+// when Spawn is set, and configures it from cc.
 func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.ControllerConfig, deps Deps) (Controller, error) {
 	var ctrl Controller
 	err := safeCall(log, "factory", func() error {
+		if m.opts.Spawn != nil {
+			rc := newRemoteController(reg, deps, m.opts.Spawn, m.logLevel)
+			rc.grace = m.tun.processGrace
+			ctrl = rc
+			return nil
+		}
 		ctrl = reg.Factory(deps)
 		if ctrl == nil {
 			return errors.New("factory returned nil")
@@ -401,7 +420,58 @@ func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.Cont
 	if err == nil {
 		err = safeCall(log, "configure", func() error { return ctrl.Configure(decoder(cc)) })
 	}
+	if err != nil {
+		closeController(ctrl)
+	}
 	return ctrl, err
+}
+
+// closeController ends a controller's process, if it has one.
+func closeController(c Controller) {
+	if cl, ok := c.(io.Closer); ok {
+		_ = cl.Close()
+	}
+}
+
+func (m *Manager) logLevel() string {
+	if m.opts.LogLevel == nil {
+		return ""
+	}
+	return m.opts.LogLevel.Level().String()
+}
+
+// sampleSelf measures the daemon process every few seconds.
+func (m *Manager) sampleSelf(ctx context.Context) {
+	m.self.Attach(os.Getpid(), false)
+	if m.self.Sample() != nil {
+		return // no /proc: no figures
+	}
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			_ = m.self.Sample()
+		}
+	}
+}
+
+// withProcess adds the live process figures of name's controller to s.
+func (m *Manager) withProcess(s ControllerStatus) ControllerStatus {
+	m.mu.RLock()
+	r := m.runners[s.Name]
+	m.mu.RUnlock()
+	if r == nil {
+		return s
+	}
+	if ps, ok := r.ctrl.(ProcessStatser); ok {
+		if st, ok := ps.ProcessStats(); ok {
+			s.Process = &st
+		}
+	}
+	return s
 }
 
 // stop cancels r and waits up to stopTimeout. A worker that ignores
@@ -421,6 +491,7 @@ func (m *Manager) stop(r *runner) {
 		m.zombies = append(m.zombies, r)
 		m.mu.Unlock()
 	}
+	closeController(r.ctrl)
 	r.core.setRuntime(false, false, r.dryRun)
 }
 
@@ -641,7 +712,15 @@ func (m *Manager) Health() HealthInfo {
 		SystemdNotify: m.sdNotify.Load(),
 		ConfigPath:    m.opts.Paths.Config,
 		ReconcilesOK:  m.reconcOK.Load(),
+		Process:       m.selfStats(),
 	}
+}
+
+func (m *Manager) selfStats() *ProcessStats {
+	if st, ok := m.self.Stats(); ok && st.MemoryBytes > 0 {
+		return &st
+	}
+	return nil
 }
 
 // Statuses returns every compiled-in controller, sorted by name.
@@ -649,7 +728,7 @@ func (m *Manager) Statuses() []ControllerStatus {
 	names := m.names()
 	out := make([]ControllerStatus, 0, len(names))
 	for _, n := range names {
-		out = append(out, m.book.core(n, m.regs[n].Description).snapshot())
+		out = append(out, m.withProcess(m.book.core(n, m.regs[n].Description).snapshot()))
 	}
 	return out
 }
@@ -659,7 +738,7 @@ func (m *Manager) Status(name string) (ControllerStatus, bool) {
 	if !ok {
 		return ControllerStatus{}, false
 	}
-	return m.book.core(name, reg.Description).snapshot(), true
+	return m.withProcess(m.book.core(name, reg.Description).snapshot()), true
 }
 
 // Trigger enqueues an immediate reconcile (bypassing error backoff). With
@@ -859,6 +938,7 @@ func (m *Manager) Check(ctx context.Context, name string) (ControllerStatus, err
 	if err != nil {
 		return ControllerStatus{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 	}
+	defer closeController(ctrl)
 
 	rctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()

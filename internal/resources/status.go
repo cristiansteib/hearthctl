@@ -2,6 +2,7 @@ package resources
 
 import (
 	"encoding/json"
+	"math"
 	"time"
 
 	"github.com/cristiansteib/hearthctl/internal/runtime"
@@ -30,8 +31,23 @@ type ControllerStatus struct {
 	NextReconcileTime   *time.Time  `yaml:"nextReconcileTime,omitempty" json:"nextReconcileTime,omitempty"`
 	ConsecutiveFailures int         `yaml:"consecutiveFailures" json:"consecutiveFailures"`
 	LastError           string      `yaml:"lastError,omitempty" json:"lastError,omitempty"`
+	// Process is the controller process's resource use, while it runs.
+	Process *ProcessStatus `yaml:"process,omitempty" json:"process,omitempty"`
 	// Details is the controller's own observed state, decoded from JSON.
 	Details any `yaml:"details,omitempty" json:"details,omitempty"`
+}
+
+// ProcessStatus is a controller process's CPU (percent of one core) and
+// memory (resident bytes), each with its peak since the daemon started.
+type ProcessStatus struct {
+	PID             int       `yaml:"pid" json:"pid"`
+	StartedAt       time.Time `yaml:"startedAt" json:"startedAt"`
+	CPUPercent      float64   `yaml:"cpuPercent" json:"cpuPercent"`
+	CPUPeakPercent  float64   `yaml:"cpuPeakPercent" json:"cpuPeakPercent"`
+	CPUSeconds      float64   `yaml:"cpuSeconds" json:"cpuSeconds"`
+	MemoryBytes     uint64    `yaml:"memoryBytes" json:"memoryBytes"`
+	MemoryPeakBytes uint64    `yaml:"memoryPeakBytes" json:"memoryPeakBytes"`
+	Restarts        int       `yaml:"restarts" json:"restarts"`
 }
 
 // NewControllerStatus converts a runtime status.
@@ -45,6 +61,12 @@ func NewControllerStatus(s runtime.ControllerStatus) *ControllerStatus {
 			Type: c.Type, Status: string(c.Status), Reason: c.Reason, Message: c.Message, LastTransitionTime: c.LastTransitionTime,
 		})
 	}
+	if p := s.Process; p != nil {
+		out.Process = &ProcessStatus{
+			PID: p.PID, StartedAt: p.StartedAt, CPUPercent: round1(p.CPUPercent), CPUPeakPercent: round1(p.CPUPeakPercent),
+			CPUSeconds: round1(p.CPUSeconds), MemoryBytes: p.MemoryBytes, MemoryPeakBytes: p.MemoryPeakBytes, Restarts: p.Restarts,
+		}
+	}
 	if len(s.Details) > 0 {
 		var d any
 		if json.Unmarshal(s.Details, &d) == nil {
@@ -53,6 +75,8 @@ func NewControllerStatus(s runtime.ControllerStatus) *ControllerStatus {
 	}
 	return out
 }
+
+func round1(f float64) float64 { return math.Round(f*10) / 10 }
 
 // Condition returns the condition of type t, if present.
 func (s *ControllerStatus) Condition(t string) (Condition, bool) {

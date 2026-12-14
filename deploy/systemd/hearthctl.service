@@ -70,8 +70,9 @@ RestrictRealtime=yes
 LockPersonality=yes
 # Blocks the non-native syscall ABIs (e.g. x32 or 32-bit compat on 64-bit kernels).
 SystemCallArchitectures=native
-# The daemon is a small Go process; a limit catches runaway memory use early.
-MemoryMax=128M
+# The daemon and its controller processes (one small Go process each, about
+# 10 MiB) share this limit; it catches runaway memory use early.
+MemoryMax=192M
 
 [Install]
 WantedBy=multi-user.target

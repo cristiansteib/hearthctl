@@ -1,12 +1,12 @@
  Host:        raspberrypi                    <1> controllers   <:> command    <y> yaml                         ╻ ╻┏━╸┏━┓┏━┓╺┳╸╻ ╻┏━╸╺┳╸╻   ◝
  Version:     v0.1.0                         <2> DNS records   </> filter     <e> edit                         ┣━┫┣╸ ┣━┫┣┳┛ ┃ ┣━┫┃   ┃ ┃  
- Daemon:      up 3h                          <3> events        <?> help       <r> reconcile                    ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
+ Daemon:      up 3h   cpu 0.2%   mem 14Mi    <3> events        <?> help       <r> reconcile                    ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
  Public IP:   198.51.100.20                  <4> secrets       <q> quit       <t> toggle                                                  
  Controllers: ddns Ready  selfupdate Ready                     <d> describe                                                               
 ┌────────────────────────────────────────────────────────── Controllers(all)[2] ───────────────────────────────────────────────────────────┐
-│ Name          Status     Enabled  Message                                                                                                │
-│▌ddns          Ready      true     -                                                                                                      │
-│ selfupdate    Ready      true     -                                                                                                      │
+│ Name          Status       CPU  CPU peak  Memory  Mem peak  Enabled  Message                                                             │
+│▌ddns          Ready       0.4%      3.1%   9.8Mi      12Mi  true     -                                                                   │
+│ selfupdate    Ready       0.0%      1.2%   8.1Mi     8.9Mi  true     -                                                                   │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │

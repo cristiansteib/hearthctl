@@ -31,6 +31,10 @@ func init() {
 		Columns: []Column{
 			{Name: "Name", Priority: 0, MinWidth: 12, Value: func(o Object) string { return o.Metadata.Name }},
 			{Name: "Status", Priority: 0, MinWidth: 9, Value: controllerPhase, Health: controllerHealth},
+			{Name: "CPU", Priority: 1, MinWidth: 5, Value: processValue(func(p *ProcessStatus) string { return Percent(p.CPUPercent) })},
+			{Name: "CPU peak", Priority: 2, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return Percent(p.CPUPeakPercent) })},
+			{Name: "Memory", Priority: 1, MinWidth: 6, Value: processValue(func(p *ProcessStatus) string { return Bytes(p.MemoryBytes) })},
+			{Name: "Mem peak", Priority: 2, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return Bytes(p.MemoryPeakBytes) })},
 			{Name: "Enabled", Priority: 1, MinWidth: 7, Value: func(o Object) string { return yesNo(SpecValue(o, "enabled") == "true") }},
 			{Name: "Dry-run", Priority: 2, MinWidth: 7, Value: func(o Object) string { return yesNo(SpecValue(o, "dryRun") == "true") }},
 			{Name: "Failures", Priority: 3, MinWidth: 8, Value: func(o Object) string {
@@ -39,6 +43,13 @@ func init() {
 				}
 				return ""
 			}},
+			{Name: "Restarts", Priority: 3, MinWidth: 8, Value: processValue(func(p *ProcessStatus) string { return fmt.Sprint(p.Restarts) }),
+				Health: func(o Object) string {
+					if st, ok := o.Status.(*ControllerStatus); ok && st != nil && st.Process != nil && st.Process.Restarts > 0 {
+						return "warn"
+					}
+					return ""
+				}},
 			{Name: "Last success", Priority: 2, MinWidth: 12, Value: func(o Object) string {
 				if st, ok := o.Status.(*ControllerStatus); ok && st != nil {
 					return Age(st.LastSuccessTime)
@@ -48,6 +59,40 @@ func init() {
 			{Name: "Message", Priority: 4, MinWidth: 20, Value: controllerMessage},
 		},
 	}, controllerHandler{})
+}
+
+// processValue formats a figure of the controller's process, or "-" when it
+// is not running in one (disabled, or the daemon is down).
+func processValue(f func(*ProcessStatus) string) func(Object) string {
+	return func(o Object) string {
+		if st, ok := o.Status.(*ControllerStatus); ok && st != nil && st.Process != nil {
+			return f(st.Process)
+		}
+		return "-"
+	}
+}
+
+// Percent formats a CPU share of one core.
+func Percent(p float64) string {
+	if p < 10 {
+		return fmt.Sprintf("%.1f%%", p)
+	}
+	return fmt.Sprintf("%.0f%%", p)
+}
+
+// Bytes formats a size in binary units, kubectl style (12Mi).
+func Bytes(n uint64) string {
+	const k = 1024
+	units := []string{"", "Ki", "Mi", "Gi", "Ti"}
+	v, i := float64(n), 0
+	for v >= k && i < len(units)-1 {
+		v /= k
+		i++
+	}
+	if v < 10 && i > 0 {
+		return fmt.Sprintf("%.1f%s", v, units[i])
+	}
+	return fmt.Sprintf("%.0f%s", v, units[i])
 }
 
 func yesNo(b bool) string {
