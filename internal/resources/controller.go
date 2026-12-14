@@ -71,7 +71,9 @@ func controllerHealth(o Object) string {
 	switch controllerPhase(o) {
 	case string(runtime.PhaseReady):
 		return "ok"
-	case string(runtime.PhaseDegraded), string(runtime.PhaseStarting), "Unknown":
+	case string(runtime.PhaseStarting), "Unknown":
+		return "info"
+	case string(runtime.PhaseDegraded):
 		return "warn"
 	case string(runtime.PhaseFailed):
 		return "bad"

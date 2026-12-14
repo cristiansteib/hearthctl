@@ -302,12 +302,14 @@ and for first-time setup).
 
 ## TUI (`hearthctl tui`)
 
-Screens: Dashboard (health, controllers with phase badges, auto-refresh 2s) →
-Controller detail (conditions, details, events; actions: reconcile now, enable/
-disable, toggle dry-run) → DDNS records editor (add/remove record) → Auth
-(Cloudflare: status, guided token entry with masked input + verify). Works when
-the daemon is down (shows banner, config editing still works). Keys shown in a
-footer; `?` help; `q` quit.
+k9s-style: a five-line header (host, version, daemon, public IP, controller
+phases; resource number keys; the keys valid on this screen; the logo, which
+gives way first on narrow screens, then the number keys), a bordered `:`/`/`
+command box, one table per resource kind, describe/YAML views, breadcrumbs, and a
+three-column `?` help. Below 80x22 the header collapses to one line. Palette:
+cool colours (frost, sky, iris) for information and keys; green ready, blue in
+progress, amber degraded/pending, red failed; no warm colour is used for
+anything that is not a state needing attention. Works when the daemon is down.
 
 ## Storage
 

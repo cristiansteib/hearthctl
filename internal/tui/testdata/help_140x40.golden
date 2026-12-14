@@ -1,0 +1,40 @@
+ Host:        raspberrypi                    <1> controllers   <esc> back                                      ╻ ╻┏━╸┏━┓┏━┓╺┳╸╻ ╻┏━╸╺┳╸╻   ◝
+ Version:     v0.1.0                         <2> DNS records   <:>   command                                   ┣━┫┣╸ ┣━┫┣┳┛ ┃ ┣━┫┃   ┃ ┃  
+ Daemon:      up 3h                          <3> events                                                        ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
+ Public IP:   198.51.100.20                  <4> secrets                                                                                  
+ Controllers: ddns Ready  selfupdate Ready                                                                                                
+┌────────────────────────────────────────────────────────────────── Help ──────────────────────────────────────────────────────────────────┐
+│ Resource                                    General                         Navigation                                                   │
+│ <1>        Controllers :ctl                 <:cmd>     Command mode         <j>         Down                                             │
+│ <2>        DNS records :rec                 </term>    Filter mode          <k>         Up                                               │
+│ <3>        Events :ev read-only             <tab>      Complete command     <g>         Goto top                                         │
+│ <4>        Secrets :sec read-only           <ctrl-u>   Command clear        <shift-g>   Goto bottom                                      │
+│ <enter>    Describe                         <esc>      Back/Clear           <ctrl-f>    Page down                                        │
+│ <d>        Describe                         <?>        Help                 <ctrl-b>    Page up                                          │
+│ <y>        YAML                             <ctrl-r>   Refresh                                                                           │
+│ <e>        Edit in $EDITOR                  <:q>       Quit                                                                              │
+│ <a>        Add from a template              <ctrl-c>   Quit now                                                                          │
+│ <ctrl-d>   Delete                                                                                                                        │
+│ <r>        Reconcile now                                                                                                                 │
+│ <t>        Enable or disable controller                                                                                                  │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  dnsrecords   help 

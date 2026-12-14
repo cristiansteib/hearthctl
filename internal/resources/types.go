@@ -64,7 +64,8 @@ type Column struct {
 	MinWidth int
 	// Value renders the cell; "" is shown as "-".
 	Value func(Object) string
-	// Health optionally classifies the row for colour: "ok", "warn", "bad" or "".
+	// Health optionally classifies the row for colour: "ok", "info" (in
+	// progress), "warn" (degraded or pending), "bad" (failed) or "".
 	Health func(Object) string
 }
 

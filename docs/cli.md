@@ -146,8 +146,10 @@ stored; use `hearthctl check ddns` to test it end to end. Remove the token with
 A full-screen, k9s-style browser for the same resources as `hearthctl get`:
 Controllers (`:ctl`), DNS records (`:rec`), Events (`:ev`) and Secrets (`:sec`). It
 opens on DNS records when ddns is enabled, otherwise on Controllers, and refreshes
-every 2 seconds. The header shows the host, daemon uptime, the public IP and each
-controller's health. When the daemon is down, tables still list what the config holds
+every 2 seconds. The header shows the host, version, daemon uptime, the public IP and
+each controller's phase, next to the number keys for each resource and the keys that
+work on the current screen. Colour carries meaning: green is ready, blue is
+information or in progress, amber is degraded or pending, red is failed. When the daemon is down, tables still list what the config holds
 and the status columns show `-`. Edits go through the same validation as
 `hearthctl apply`; a save that fails reopens your editor with the error on top, like
 `kubectl edit`. Tokens are never shown: `a` on Secrets opens the guided Cloudflare
@@ -163,10 +165,11 @@ token prompt (masked input, verified before it is stored).
 | `ctrl-d` | delete, after a confirmation (DNS records: stops managing only) |
 | `r` | reconcile the owning controller now |
 | `t` | enable or disable a controller |
-| `:` | switch resource, `tab` completes; `:q` quits |
+| `1`–`9` | switch resource by its number in the header |
+| `:` | open the command box: switch resource, `tab` completes; `:q` quits |
 | `/` | filter rows; `esc` clears |
 | `ctrl-r` | refresh now |
 | `esc`, `q` | back; `q` on the main table quits |
-| `?` | help |
+| `?` | help: every key, in resource, general and navigation columns |
 
 Keys that do not apply to a resource (for example `e` on Events) are not offered.

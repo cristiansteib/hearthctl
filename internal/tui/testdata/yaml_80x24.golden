@@ -1,5 +1,8 @@
- hearthctl v0.1.0   raspberrypi   daemon up 3h   ip 198.51.100.20              ◝
- ddns Ready   selfupdate Ready                                                
+ Host:        raspberrypi                    <1> controllers   <esc> back      ◝
+ Version:     v0.1.0                         <2> DNS records   <d>   describe 
+ Daemon:      up 3h                          <3> events        <e>   edit     
+ Public IP:   198.51.100.20                  <4> secrets       <r>   reconcile
+ Controllers: ddns Ready  selfupdate Ready                     <?>   help     
 ┌────────────────────── YAML(dnsrecords/vpn.example.com) ──────────────────────┐
 │  1 apiVersion: hearthctl/v1                                                  │
 │  2 kind: DNSRecord                                                           │
@@ -17,8 +20,5 @@
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- <dnsrecords> <yaml>
+  dnsrecords   yaml 

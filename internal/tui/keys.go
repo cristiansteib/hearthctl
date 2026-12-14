@@ -65,6 +65,12 @@ func (m *Model) back() {
 }
 
 func (m *Model) tableKey(s string) tea.Cmd {
+	if len(s) == 1 && s[0] >= '1' && s[0] <= '9' {
+		if ks := m.o.Store.Kinds(); int(s[0]-'1') < len(ks) {
+			return m.switchKind(ks[s[0]-'1'])
+		}
+		return nil
+	}
 	page := max(1, m.tableRows()-1)
 	switch s {
 	case "j", "down":

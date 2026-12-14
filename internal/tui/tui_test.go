@@ -15,6 +15,7 @@ import (
 
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/resources"
+	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
 
 var update = flag.Bool("update", false, "rewrite testdata/*.golden")
@@ -220,7 +221,7 @@ func TestDefaultKindControllersWhenDDNSOff(t *testing.T) {
 	if m.kind.Name != resources.KindController {
 		t.Fatalf("kind %s", m.kind.Name)
 	}
-	if v := plain(m); !strings.Contains(v, "daemon down") || !strings.Contains(v, "ddns") {
+	if v := plain(m); !strings.Contains(v, "Daemon:      down") || !strings.Contains(v, "ddns") {
 		t.Errorf("daemon down view:\n%s", v)
 	}
 }
@@ -269,7 +270,7 @@ func TestCommandAutocomplete(t *testing.T) {
 	}
 	press(t, m, ":")
 	typeText(t, m, "ev")
-	if v := plain(m); !strings.Contains(v, ":ev█ents") {
+	if v := plain(m); !strings.Contains(v, "🔥> ev█ents") || !strings.Contains(v, "┌──") {
 		t.Errorf("prompt:\n%s", v)
 	}
 	press(t, m, "tab", "enter")
@@ -489,14 +490,49 @@ func TestTooSmall(t *testing.T) {
 }
 
 func TestHeaderCollapses(t *testing.T) {
-	m, _, _ := newTest(t, 120, 19)
-	v := checkFrame(t, m)
-	if strings.Contains(v, "selfupdate Ready") || strings.Contains(v, "<:> command") {
-		t.Errorf("short screen should have a one-line header:\n%s", v)
+	for _, sz := range [][2]int{{120, 21}, {79, 30}} {
+		m, _, _ := newTest(t, sz[0], sz[1])
+		v := checkFrame(t, m)
+		if strings.Contains(v, "Controllers:") || strings.Contains(v, "<:> command") || !strings.Contains(v, "daemon up 3h") {
+			t.Errorf("%dx%d should have a one-line header:\n%s", sz[0], sz[1], v)
+		}
 	}
-	m.Update(tea.WindowSizeMsg{Width: 99, Height: 30})
-	if v := checkFrame(t, m); strings.Contains(v, "<:> command") || !strings.Contains(v, "selfupdate Ready") {
-		t.Errorf("narrow screen should hide hints:\n%s", v)
+	m, _, _ := newTest(t, 100, 30)
+	v := checkFrame(t, m)
+	for _, want := range []string{"Controllers: ddns Ready", "<1> controllers", "<:> command"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("full header missing %q:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "┏━╸") {
+		t.Errorf("logo should give way at 100 columns:\n%s", v)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	if v := checkFrame(t, m); !strings.Contains(v, "┏━╸") {
+		t.Errorf("logo missing at 140 columns:\n%s", v)
+	}
+}
+
+func TestNumberKeysSwitchKind(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	press(t, m, "3")
+	if m.kind.Name != resources.KindEvent {
+		t.Fatalf("3 -> %s", m.kind.Name)
+	}
+	press(t, m, "9")
+	if m.kind.Name != resources.KindEvent {
+		t.Fatalf("9 changed kind to %s", m.kind.Name)
+	}
+}
+
+func TestPhaseColours(t *testing.T) {
+	m, _, _ := newTest(t, 120, 30)
+	got := map[runtime.Phase]any{}
+	for _, p := range []runtime.Phase{runtime.PhaseReady, runtime.PhaseStarting, runtime.PhaseDegraded, runtime.PhaseFailed} {
+		got[p] = m.phaseStyle(p).GetForeground()
+	}
+	if got[runtime.PhaseDegraded] == got[runtime.PhaseFailed] || got[runtime.PhaseStarting] == got[runtime.PhaseDegraded] || got[runtime.PhaseReady] == got[runtime.PhaseStarting] {
+		t.Errorf("phases share a colour: %v", got)
 	}
 }
 
@@ -513,7 +549,7 @@ func TestHelpListsKinds(t *testing.T) {
 	m, _, _ := newTest(t, 100, 40)
 	press(t, m, "?")
 	v := checkFrame(t, m)
-	for _, want := range []string{"Help", ":rec", ":ctl", "read-only", "ctrl-d"} {
+	for _, want := range []string{"Help", "Resource", "General", "Navigation", "<1>", ":rec", ":ctl", "read-only", "<ctrl-d>", "<shift-g>"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("help missing %q", want)
 		}
@@ -543,6 +579,9 @@ func TestSnapshots(t *testing.T) {
 		{"describe_100x30", 100, 30, []string{"d"}},
 		{"yaml_80x24", 80, 24, []string{"y"}},
 		{"ctl_140x40", 140, 40, []string{":", "c", "t", "l", "enter"}},
+		{"help_140x40", 140, 40, []string{"?"}},
+		{"help_80x30", 80, 30, []string{"?"}},
+		{"prompt_100x30", 100, 30, []string{":", "r", "e"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _, _ := newTest(t, tc.w, tc.h)

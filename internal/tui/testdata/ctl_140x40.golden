@@ -1,5 +1,8 @@
- hearthctl v0.1.0   raspberrypi   daemon up 3h   ip 198.51.100.20    <:> command  <?> help      <y> yaml  <r> reconcile                    ◝
- ddns Ready   selfupdate Ready                                       </> filter   <d> describe  <e> edit  <t> toggle                      
+ Host:        raspberrypi                    <1> controllers   <:> command    <y> yaml                         ╻ ╻┏━╸┏━┓┏━┓╺┳╸╻ ╻┏━╸╺┳╸╻   ◝
+ Version:     v0.1.0                         <2> DNS records   </> filter     <e> edit                         ┣━┫┣╸ ┣━┫┣┳┛ ┃ ┣━┫┃   ┃ ┃  
+ Daemon:      up 3h                          <3> events        <?> help       <r> reconcile                    ╹ ╹┗━╸╹ ╹╹┗╸ ╹ ╹ ╹┗━╸ ╹ ┗━╸
+ Public IP:   198.51.100.20                  <4> secrets       <q> quit       <t> toggle                                                  
+ Controllers: ddns Ready  selfupdate Ready                     <d> describe                                                               
 ┌────────────────────────────────────────────────────────── Controllers(all)[2] ───────────────────────────────────────────────────────────┐
 │ Name          Status     Enabled  Message                                                                                                │
 │▌ddns          Ready      true     -                                                                                                      │
@@ -33,8 +36,5 @@
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- <controllers>
+  controllers 

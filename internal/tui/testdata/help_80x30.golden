@@ -1,0 +1,30 @@
+ Host:        raspberrypi                    <1> controllers   <esc> back      ◝
+ Version:     v0.1.0                         <2> DNS records   <:>   command  
+ Daemon:      up 3h                          <3> events                       
+ Public IP:   198.51.100.20                  <4> secrets                      
+ Controllers: ddns Ready  selfupdate Ready                                    
+┌──────────────────────────────────── Help ────────────────────────────────────┐
+│ Resource                                    General                          │
+│ <1>        Controllers :ctl                 <:cmd>     Command mode          │
+│ <2>        DNS records :rec                 </term>    Filter mode           │
+│ <3>        Events :ev read-only             <tab>      Complete command      │
+│ <4>        Secrets :sec read-only           <ctrl-u>   Command clear         │
+│ <enter>    Describe                         <esc>      Back/Clear            │
+│ <d>        Describe                         <?>        Help                  │
+│ <y>        YAML                             <ctrl-r>   Refresh               │
+│ <e>        Edit in $EDITOR                  <:q>       Quit                  │
+│ <a>        Add from a template              <ctrl-c>   Quit now              │
+│ <ctrl-d>   Delete                                                            │
+│ <r>        Reconcile now                    Navigation                       │
+│ <t>        Enable or disable controller     <j>         Down                 │
+│                                             <k>         Up                   │
+│                                             <g>         Goto top             │
+│                                             <shift-g>   Goto bottom          │
+│                                             <ctrl-f>    Page down            │
+│                                             <ctrl-b>    Page up              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+  dnsrecords   help 

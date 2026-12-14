@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"github.com/charmbracelet/lipgloss"
+
 	"regexp"
 	"strings"
 
@@ -258,23 +260,27 @@ func renderTable(st styles, cols []resources.Column, rows []row, l layout, sel, 
 	return out
 }
 
-// box draws a border around lines with title centered in the top edge.
-// w and h are the outer size; lines are clipped and padded to fit.
+// box draws a border around lines with a pre-styled title centered in the
+// top edge. w and h are the outer size; lines are clipped and padded to fit.
 func box(st styles, title string, lines []string, w, h int) []string {
+	return frame(st.line, title, lines, w, h)
+}
+
+// frame is box with the border drawn in border.
+func frame(border lipgloss.Style, title string, lines []string, w, h int) []string {
 	inner := w - 2
 	if inner < 1 || h < 2 {
 		return nil
 	}
 	t := ""
 	if title != "" {
-		t = " " + title + " "
+		t = clip(" "+title+" ", inner)
 	}
-	t = truncate(t, inner)
 	fill := inner - width(t)
 	left := fill / 2
-	top := st.line.Render("┌"+strings.Repeat("─", left)) + st.title.Render(t) + st.line.Render(strings.Repeat("─", fill-left)+"┐")
+	top := border.Render("┌"+strings.Repeat("─", left)) + t + border.Render(strings.Repeat("─", fill-left)+"┐")
 	out := []string{top}
-	side := st.line.Render("│")
+	side := border.Render("│")
 	for i := 0; i < h-2; i++ {
 		l := ""
 		if i < len(lines) {
@@ -282,5 +288,5 @@ func box(st styles, title string, lines []string, w, h int) []string {
 		}
 		out = append(out, side+padRight(clip(l, inner), inner)+side)
 	}
-	return append(out, st.line.Render("└"+strings.Repeat("─", inner)+"┘"))
+	return append(out, border.Render("└"+strings.Repeat("─", inner)+"┘"))
 }
