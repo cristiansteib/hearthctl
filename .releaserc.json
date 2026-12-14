@@ -1,23 +1,69 @@
 {
-  "branches": ["main"],
+  "branches": [
+    "main"
+  ],
   "tagFormat": "v${version}",
   "plugins": [
-    ["@semantic-release/commit-analyzer", { "preset": "conventionalcommits" }],
-    ["@semantic-release/release-notes-generator", { "preset": "conventionalcommits" }],
-    ["@semantic-release/exec", {
-      "verifyReleaseCmd": "echo \"next version: v${nextRelease.version}\"",
-      "prepareCmd": "make release VERSION=v${nextRelease.version} && make sign && make verify-release"
-    }],
-    ["@semantic-release/github", {
-      "assets": [
-        { "path": "dist/hearthctl_*.tar.gz" },
-        { "path": "dist/checksums.txt" },
-        { "path": "dist/checksums.txt.sig" }
-      ],
-      "successComment": false,
-      "failComment": false,
-      "failTitle": false,
-      "releasedLabels": false
-    }]
+    [
+      "@semantic-release/commit-analyzer",
+      {
+        "preset": "conventionalcommits",
+        "releaseRules": [
+          {
+            "breaking": true,
+            "release": "patch"
+          },
+          {
+            "type": "feat",
+            "release": "patch"
+          },
+          {
+            "type": "fix",
+            "release": "patch"
+          },
+          {
+            "type": "perf",
+            "release": "patch"
+          },
+          {
+            "type": "refactor",
+            "release": "patch"
+          }
+        ]
+      }
+    ],
+    [
+      "@semantic-release/release-notes-generator",
+      {
+        "preset": "conventionalcommits"
+      }
+    ],
+    [
+      "@semantic-release/exec",
+      {
+        "verifyReleaseCmd": "echo \"next version: v${nextRelease.version}\"",
+        "prepareCmd": "make release VERSION=v${nextRelease.version} && make sign && make verify-release"
+      }
+    ],
+    [
+      "@semantic-release/github",
+      {
+        "assets": [
+          {
+            "path": "dist/hearthctl_*.tar.gz"
+          },
+          {
+            "path": "dist/checksums.txt"
+          },
+          {
+            "path": "dist/checksums.txt.sig"
+          }
+        ],
+        "successComment": false,
+        "failComment": false,
+        "failTitle": false,
+        "releasedLabels": false
+      }
+    ]
   ]
 }

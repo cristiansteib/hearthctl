@@ -51,9 +51,12 @@ builds only: release binaries ignore them unless linked with
 ## Releasing (maintainers)
 
 Releases are automatic. Write commit messages as
-[Conventional Commits](https://www.conventionalcommits.org): `fix:` cuts a patch,
-`feat:` a minor release, and `feat!:` or a `BREAKING CHANGE:` footer a major one.
-`docs:`, `test:`, `ci:` and `chore:` commits never release.
+[Conventional Commits](https://www.conventionalcommits.org). Until hearthctl declares a
+stable version, every release is a patch (0.0.x): `fix:`, `feat:`, `perf:`, `refactor:`
+and breaking changes (`feat!:` or a `BREAKING CHANGE:` footer) all bump the patch number,
+and there is no backward compatibility between 0.0.x versions. `docs:`, `test:`, `ci:`,
+`build:` and `chore:` commits never release. The rules live in `.releaserc.json`
+(`releaseRules`); remove them when the first stable version ships.
 
 When CI passes on `main`, `.github/workflows/release.yml` runs
 [semantic-release](https://semantic-release.gitbook.io) (versions pinned by
