@@ -117,6 +117,9 @@ Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `dele
 | `receivers[].match.noResolved` | `false` | `true`: do not send `Recovered`/`*Resolved` |
 | `receivers[].repeatInterval` | `1h` | the same warning is sent again at most this often |
 
+`hearthctl notify "<message>"` (and the MCP tool `notifier_send`) sends a message to
+every receiver, whatever its `match`, never rate-limited.
+
 A recovery is sent only when its warning was. A new receiver starts from now; it does
 not replay history. Delivery is at least once: a failed send is retried.
 

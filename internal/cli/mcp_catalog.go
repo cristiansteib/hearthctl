@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 	"strconv"
@@ -64,14 +65,15 @@ var mcpIdempotent = map[string]bool{
 
 // mcpToolSpec describes one tool on top of a cobra command.
 type mcpToolSpec struct {
-	name  string
-	path  string   // cobra path below the root, e.g. "config show"
-	bound []string // leading positional args fixed by the catalog
-	fixed []string // flags always passed, e.g. --check
-	flags []string // non-nil: only these flags are exposed
-	stdin string   // input property passed to the command on stdin (never through a shell)
-	descr string   // overrides cmd.Short
-	ann   *mcp.Annotations
+	name       string
+	path       string   // cobra path below the root, e.g. "config show"
+	bound      []string // leading positional args fixed by the catalog
+	fixed      []string // flags always passed, e.g. --check
+	flags      []string // non-nil: only these flags are exposed
+	stdin      string   // input property passed to the command on stdin (never through a shell)
+	stdinDescr string   // its description (default: a manifest)
+	descr      string   // overrides cmd.Short
+	ann        *mcp.Annotations
 }
 
 type mcpFeatureOverride struct {
@@ -99,8 +101,15 @@ var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 	"notifier": {
 		instructions: []string{
 			"Receivers are added with notifier_apply (kind Receiver); run notifier_reconcile to send pending events.",
+			"notifier_send sends a message to every receiver now (the daemon holds the tokens): use it to tell the human something.",
 			"Telegram bot tokens and webhook URLs are secrets: never ask for them or pass them through a tool. Ask the human to run `hearthctl auth telegram` (it prints the chat ids) or `hearthctl auth secret <name>` on the host.",
 		},
+		extra: []mcpToolSpec{{
+			name: "notifier_send", path: "notify", fixed: []string{"-"}, flags: []string{"warning"},
+			stdin: "message", stdinDescr: "the message, plain text (at most 3500 bytes)",
+			descr: "Send a message to every notifier receiver (Telegram, webhook) now and wait for the delivery",
+			ann:   &mcp.Annotations{OpenWorldHint: true},
+		}},
 	},
 	"backup": {
 		instructions: []string{
@@ -363,7 +372,8 @@ func (f *mcpFeature) add(root *cobra.Command, spec mcpToolSpec) {
 	})
 
 	if spec.stdin != "" {
-		props[spec.stdin] = map[string]any{"type": "string", "description": "YAML or JSON manifest: one or more hearthctl/v1 objects (documents separated by ---), as printed by get"}
+		descr := cmp.Or(spec.stdinDescr, "YAML or JSON manifest: one or more hearthctl/v1 objects (documents separated by ---), as printed by get")
+		props[spec.stdin] = map[string]any{"type": "string", "description": descr}
 		required = append(required, spec.stdin)
 		def.params = append(def.params, mcpParam{prop: spec.stdin, kind: "stdin", required: true})
 	}

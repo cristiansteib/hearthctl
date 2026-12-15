@@ -283,3 +283,7 @@ func TestE2ECrashHook(t *testing.T) {
 		t.Fatalf("version: %+v", r)
 	}
 }
+
+func (f *fakeDaemon) Notify(kind runtime.EventKind, message string) (runtime.Event, error) {
+	return runtime.Event{Controller: runtime.NotifySource, Kind: kind, Reason: runtime.ReasonNotification, Message: message}, nil
+}

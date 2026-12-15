@@ -233,7 +233,9 @@ On demand, watching `Event`. A reconcile reads events since each receiver's curs
 most 15 per message; webhook: JSON), and advances the cursor only after a send
 succeeded (at least once). It remembers which warnings it sent (`open`) to send their
 recovery and to rate-limit repeats (`repeatInterval`). Telegram 429 `retry_after` is
-honoured.
+honoured. `POST /v1/events` (`hearthctl notify`) records an event of source
+`hearthctl` with reason `Notification`; the notifier sends those to every receiver,
+ignoring `match` and `repeatInterval`.
 
 ## backup controller
 

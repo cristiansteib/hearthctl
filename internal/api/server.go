@@ -36,6 +36,7 @@ type Backend interface {
 	DeleteSecret(name string) error
 	CloudflareZones(ctx context.Context) ([]cloudflare.Zone, error)
 	Watch() (<-chan runtime.Change, func())
+	Notify(kind runtime.EventKind, message string) (runtime.Event, error)
 }
 
 // *runtime.Manager's methods match Backend exactly, so it is used directly;
@@ -172,6 +173,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+PathSecrets+"/{name}", s.deleteSecret)
 	mux.HandleFunc("GET "+PathCloudflareZones, s.cloudflareZones)
 	mux.HandleFunc("GET "+PathEvents, s.events)
+	mux.HandleFunc("POST "+PathEvents, s.notify)
 	mux.HandleFunc("GET "+PathWatch, s.watch)
 	mux.HandleFunc("POST "+PathReload, s.reload)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +318,23 @@ func (s *Server) putSecret(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
+func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
+	var req NotifyRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, Error{Code: CodeInvalidArgument, Message: "invalid request body (want {\"kind\":\"Normal\",\"message\":\"...\"})"})
+		return
+	}
+	if req.Kind == "" {
+		req.Kind = runtime.EventNormal
+	}
+	e, err := s.b.Notify(req.Kind, req.Message)
+	if err != nil {
+		s.fail(w, "", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, e)
+}
+
 func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if err := s.b.DeleteSecret(name); err != nil {
@@ -441,6 +460,8 @@ func (s *Server) fail(w http.ResponseWriter, name string, err error) {
 		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is disabled", name), Hint: "hearthctl enable " + name}
 	case errors.Is(err, runtime.ErrControllerNotRunning):
 		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: fmt.Sprintf("controller %q is enabled but not running", name), Hint: "hearthctl describe ctl " + name}
+	case errors.Is(err, runtime.ErrInvalidNotification):
+		status, e = http.StatusBadRequest, Error{Code: CodeInvalidArgument, Message: err.Error()}
 	case errors.Is(err, runtime.ErrInvalidSpec):
 		status, e = http.StatusConflict, Error{Code: CodeInvalidArgument, Message: err.Error(), Hint: "hearthctl config validate"}
 	case errors.Is(err, runtime.ErrTooManySecrets):

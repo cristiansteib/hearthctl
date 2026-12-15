@@ -275,3 +275,26 @@ func TestWebhookReceiver(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestNotificationsReachEveryReceiverEveryTime(t *testing.T) {
+	c, tg, evs, _ := setup(t, `receivers:
+  - name: me
+    telegram: {chatID: "42"}
+    match: {controllers: [ddns], kinds: [Warning]}
+`)
+	if err := reconcile(t, c); err != nil { // first run: cursor = now
+		t.Fatal(err)
+	}
+	evs.add(runtime.EventNormal, runtime.NotifySource, runtime.ReasonNotification, "backup <done> & ok")
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	evs.add(runtime.EventNormal, runtime.NotifySource, runtime.ReasonNotification, "second, right away")
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	got := tg.sent()
+	if len(got) != 2 || got[0] != "💬 <b>pi</b>\nbackup &lt;done&gt; &amp; ok" || !strings.Contains(got[1], "second") {
+		t.Fatalf("sent %q", got)
+	}
+}

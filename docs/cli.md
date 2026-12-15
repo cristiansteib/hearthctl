@@ -37,6 +37,7 @@ root.
 | `hearthctl check [controller]` | dry-run reconcile, changes nothing; exit 7 when not in sync. With a name the JSON is one `CheckOutput`; without, `{"ok":..,"controllers":{name: CheckOutput}}` for every enabled controller plus ddns |
 | `hearthctl reconcile <kind>/<name> [--wait 30s]` | reconcile now (daemon): a controller, or the controller that owns the object (`reconcile rec/home.example.com` runs ddns). A manual reconcile is a full verify: ddns re-reads Cloudflare instead of its "IP unchanged" fast path |
 | `hearthctl status [--check] [--wait-ready 2m]` | health and all controllers; `--check` exits 7 unless all are Ready |
+| `hearthctl notify [--warning] [--wait 30s] <message\|->` | send a message to every notifier receiver now, through the daemon (no token needed: for scripts, cron jobs and agents). Fails unless every receiver got it within `--wait` |
 | `hearthctl logs [-f] [-n 100] [--since "1h ago"]` | the daemon's logs (`journalctl -u hearthctl`; text only). Needs membership in `systemd-journal` (or `adm`), or `sudo` |
 
 ### Host and tooling

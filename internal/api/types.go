@@ -18,6 +18,7 @@ import (
 //	GET  /v1/controllers/{name}              -> runtime.ControllerStatus
 //	POST /v1/controllers/{name}/reconcile    body ReconcileRequest -> runtime.ControllerStatus
 //	GET  /v1/events?controller=&limit=&since= -> []runtime.Event (newest first; since: RFC 3339, events after it)
+//	POST /v1/events {kind, message}  -> 201 runtime.Event (a notification: the notifier sends it to every receiver)
 //	GET  /v1/watch                           -> stream of runtime.Change, one JSON object per line, until the
 //	                                          client hangs up; a {"type":"Bookmark"} line every 30s keeps it alive
 //	POST /v1/reload                          -> Health (re-read config now; normally fsnotify does it)
@@ -111,6 +112,17 @@ type Client interface {
 	ListSecrets(ctx context.Context) ([]secrets.Info, error)
 	PutSecret(ctx context.Context, name, value string) (secrets.Info, error)
 	DeleteSecret(ctx context.Context, name string) error
+}
+
+// NotifyRequest is the body of POST /v1/events.
+type NotifyRequest struct {
+	Kind    runtime.EventKind `json:"kind,omitempty"` // Normal (default) or Warning
+	Message string            `json:"message"`
+}
+
+// Notifier is implemented by the Client returned from NewClient.
+type Notifier interface {
+	Notify(ctx context.Context, kind runtime.EventKind, message string) (runtime.Event, error)
 }
 
 // Watcher is implemented by the Client returned from NewClient (a separate
