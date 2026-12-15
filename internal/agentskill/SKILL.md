@@ -5,7 +5,7 @@ description: Operate hearthctl, the daemon + kubectl-like CLI that keeps a home 
 
 # hearthctl (skill for hearthctl {{HEARTHCTL_VERSION}})
 
-hearthctl runs controllers (ddns, selfupdate) in a daemon; its CLI manages them as
+hearthctl runs controllers (ddns, selfupdate, node, notifier, backup) in a daemon; its CLI manages them as
 Kubernetes-style resources stored in `/etc/hearthctl/config.yaml`. Newer versions keep these rules.
 
 ## Golden rules
@@ -26,7 +26,10 @@ Kubernetes-style resources stored in `/etc/hearthctl/config.yaml`. Newer version
 - Never read files under `/var/lib/hearthctl/credentials`, never print a token.
   `hearthctl get secrets` shows metadata only. To store a token the human runs
   `hearthctl auth cloudflare`, or pipes it from a source they control into
-  `hearthctl auth cloudflare --token-stdin`.
+  `hearthctl auth cloudflare --token-stdin`. The same goes for `auth telegram`,
+  `auth gdrive` and `auth secret <name>` (S3 keys, webhook URLs).
+- Backups are encrypted to age public keys (`age1...`); never ask for, create on the
+  host, or print the private identity.
 - Only `install`, `uninstall` and `self-update` need `sudo`; ask the human to run them.
   Exit 5 elsewhere means the user is not in the `hearthctl` group.
 

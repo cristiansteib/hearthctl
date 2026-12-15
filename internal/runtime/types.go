@@ -83,7 +83,35 @@ type Deps struct {
 	StateDir string
 	// DryRun: controllers must observe and report but never mutate external state.
 	DryRun bool
+	// Events reads the daemon's recent events (the watch side of the API
+	// server): controllers that declare Watches use it to see what changed.
+	Events EventReader
 }
+
+// EventReader reads recent events, oldest first.
+type EventReader interface {
+	// EventsSince returns the events recorded after t, oldest first.
+	EventsSince(t time.Time) ([]Event, error)
+}
+
+// ProcessMode says where a controller runs.
+type ProcessMode int
+
+const (
+	// ProcessLongLived (default): its own process, started with the
+	// controller and kept until it is disabled.
+	ProcessLongLived ProcessMode = iota
+	// ProcessOnDemand: its own process, started for a reconcile and ended
+	// once it has been idle for IdleExit. It costs no memory between runs;
+	// it must not have Sources of its own (nothing would run them).
+	ProcessOnDemand
+	// ProcessInDaemon: a goroutine of the daemon. Only for small controllers
+	// that hold no secrets and do no network I/O (node).
+	ProcessInDaemon
+)
+
+// KindEvent is the object kind a controller watches to react to events.
+const KindEvent = "Event"
 
 // Factory builds a controller. It must not do I/O; do that in Reconcile.
 type Factory func(Deps) Controller
@@ -93,6 +121,22 @@ type Registration struct {
 	Name        string
 	Description string
 	Factory     Factory
+	// Process says where the controller runs (default: its own process).
+	Process ProcessMode
+	// IdleExit is how long an on-demand process stays after its last
+	// reconcile (default 30s).
+	IdleExit time.Duration
+	// Watches lists the kinds of object changes that trigger a reconcile
+	// (KindEvent: any event of another controller). The daemon is the API
+	// server: it sees every change and enqueues the watchers.
+	Watches []string
+	// Secrets returns the names of the stored secrets the spec refers to.
+	// A controller can read only those: the daemon hands them over on
+	// request (the controller process never holds the data key). Nil means
+	// the controller reads no secrets.
+	Secrets func(decode func(v any) error) ([]string, error)
+	// ReconcileTimeout overrides the 2m reconcile timeout (backups).
+	ReconcileTimeout time.Duration
 }
 
 var (

@@ -20,12 +20,13 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
 
-// HostOptions are the controller host's streams and services.
+// HostOptions are the controller host's streams. The process never opens
+// the secrets store: it asks the daemon, which answers only for the secrets
+// the controller's spec refers to.
 type HostOptions struct {
-	In      io.Reader // requests from the daemon
-	Out     io.Writer // replies, status and source events to the daemon
-	Log     io.Writer // JSON log lines (the daemon's stderr, i.e. the journal)
-	Secrets secrets.Store
+	In  io.Reader // requests from the daemon
+	Out io.Writer // replies, status and source events to the daemon
+	Log io.Writer // JSON log lines (the daemon's stderr, i.e. the journal)
 }
 
 // ServeHost runs one controller for the daemon that started this process,
@@ -33,7 +34,7 @@ type HostOptions struct {
 func ServeHost(ctx context.Context, o HostOptions) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	h := &host{ctx: ctx, enc: json.NewEncoder(o.Out), secrets: o.Secrets, logW: o.Log, inflight: map[uint64]context.CancelFunc{}}
+	h := &host{ctx: ctx, enc: json.NewEncoder(o.Out), logW: o.Log, inflight: map[uint64]context.CancelFunc{}, asks: map[uint64]chan wireMsg{}}
 	h.level.Set(slog.LevelInfo)
 	sc := bufio.NewScanner(o.In)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
@@ -52,11 +53,10 @@ func ServeHost(ctx context.Context, o HostOptions) error {
 }
 
 type host struct {
-	ctx     context.Context
-	secrets secrets.Store
-	logW    io.Writer
-	level   slog.LevelVar
-	log     *slog.Logger
+	ctx   context.Context
+	logW  io.Writer
+	level slog.LevelVar
+	log   *slog.Logger
 
 	wmu sync.Mutex
 	enc *json.Encoder
@@ -67,6 +67,78 @@ type host struct {
 
 	mu       sync.Mutex
 	inflight map[uint64]context.CancelFunc
+	askID    uint64
+	asks     map[uint64]chan wireMsg
+}
+
+// askTimeout bounds a request to the daemon. Asking from Configure would
+// deadlock (the answer is read by the loop that runs Configure): it times out.
+const askTimeout = 15 * time.Second
+
+// ask sends a request to the daemon and waits for its answer.
+func (h *host) ask(m wireMsg) (wireMsg, error) {
+	ch := make(chan wireMsg, 1)
+	h.mu.Lock()
+	h.askID++
+	m.ID = h.askID
+	h.asks[m.ID] = ch
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.asks, m.ID)
+		h.mu.Unlock()
+	}()
+	h.send(m)
+	t := time.NewTimer(askTimeout)
+	defer t.Stop()
+	select {
+	case a := <-ch:
+		return a, nil
+	case <-h.ctx.Done():
+		return wireMsg{}, h.ctx.Err()
+	case <-t.C:
+		return wireMsg{}, fmt.Errorf("daemon did not answer %s in %s", m.Op, askTimeout)
+	}
+}
+
+// hostSecrets reads secrets through the daemon (read-only).
+type hostSecrets struct{ h *host }
+
+func (s hostSecrets) Get(name string) ([]byte, error) {
+	a, err := s.h.ask(wireMsg{Op: opGetSecret, Secret: name})
+	switch {
+	case err != nil:
+		return nil, err
+	case a.ErrKind == "notFound":
+		return nil, fmt.Errorf("%w: %s", secrets.ErrNotFound, name)
+	case a.Err != "":
+		return nil, errors.New(a.Err)
+	}
+	return a.Value, nil
+}
+
+func (s hostSecrets) Stat(name string) (secrets.Info, error) {
+	if _, err := s.Get(name); err != nil {
+		return secrets.Info{}, err
+	}
+	return secrets.Info{Name: name, Source: "daemon"}, nil
+}
+func (hostSecrets) Put(string, []byte) error      { return errSecretsReadOnly }
+func (hostSecrets) Delete(string) error           { return errSecretsReadOnly }
+func (hostSecrets) List() ([]secrets.Info, error) { return nil, errSecretsReadOnly }
+
+// hostEvents reads the daemon's events.
+type hostEvents struct{ h *host }
+
+func (e hostEvents) EventsSince(t time.Time) ([]Event, error) {
+	a, err := e.h.ask(wireMsg{Op: opGetEvents, Since: &t})
+	if err != nil {
+		return nil, err
+	}
+	if a.Err != "" {
+		return nil, errors.New(a.Err)
+	}
+	return a.Events, nil
 }
 
 func (h *host) send(m wireMsg) {
@@ -128,7 +200,7 @@ func (h *host) handle(m wireMsg) error {
 		h.setLevel(m.LogLevel)
 		h.log = slog.New(slog.NewJSONHandler(h.logW, &slog.HandlerOptions{Level: &h.level})).
 			With("controller", m.Name, "pid", os.Getpid())
-		deps := Deps{Log: h.log, Status: hostStatus{h}, Secrets: h.secrets, StateDir: m.StateDir, DryRun: m.DryRun}
+		deps := Deps{Log: h.log, Status: hostStatus{h}, Secrets: hostSecrets{h}, Events: hostEvents{h}, StateDir: m.StateDir, DryRun: m.DryRun}
 		var ctrl Controller
 		err := safeCall(h.log, "factory", func() error {
 			if ctrl = reg.Factory(deps); ctrl == nil {
@@ -205,6 +277,13 @@ func (h *host) handle(m wireMsg) error {
 			c()
 		}
 		h.mu.Unlock()
+	case opAnswer:
+		h.mu.Lock()
+		ch := h.asks[m.ID]
+		h.mu.Unlock()
+		if ch != nil {
+			ch <- m
+		}
 	}
 	return nil
 }

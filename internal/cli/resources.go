@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -14,6 +17,7 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/columns"
 	"github.com/cristiansteib/hearthctl/internal/resources"
+	"github.com/cristiansteib/hearthctl/internal/runtime"
 )
 
 // APIResource is one row of `api-resources`.
@@ -199,6 +203,7 @@ func tableWidth(h []string, rows [][]string) int {
 
 func newGetCmd(e *cliEnv) *cobra.Command {
 	var output string
+	var watch bool
 	cmd := &cobra.Command{
 		Use:   "get <kind> [name]",
 		Short: "List resources of a kind, or show one (-o yaml prints applyable YAML)",
@@ -207,7 +212,9 @@ func newGetCmd(e *cliEnv) *cobra.Command {
   hearthctl get rec/home.example.com -o json
   hearthctl get controllers -o wide
   hearthctl get ctl -o custom-columns=NAME:.metadata.name,PID:.status.process.pid
-  hearthctl get ctl ddns -o jsonpath='{.status.process.memoryPeakBytes}'`,
+  hearthctl get ctl ddns -o jsonpath='{.status.process.memoryPeakBytes}'
+  hearthctl get events --watch        # new events as they happen
+  hearthctl get node -w -o json       # one JSON object per change`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: e.runE(func(cmd *cobra.Command, args []string) error {
 			kind, name, err := splitRef(args, false)
@@ -235,6 +242,9 @@ func newGetCmd(e *cliEnv) *cobra.Command {
 			format := output
 			if e.jsonOut {
 				format = "json"
+			}
+			if watch {
+				return e.watchObjects(cmd.Context(), st, k, name, format, objs)
 			}
 			switch format {
 			case "json":
@@ -283,7 +293,112 @@ func newGetCmd(e *cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "table",
 		"output format: table, wide, yaml, json, custom-columns=<NAME>:<jsonPath>,... or jsonpath=<path> (--json implies json)")
+	cmd.Flags().BoolVarP(&watch, "watch", "w", false,
+		"after listing, print objects again as they change (the daemon streams changes); -o json prints one object per line")
 	return annotate(cmd, "optional", false, "resources.List|resources.Object")
+}
+
+// watchObjects prints objs, then follows the daemon's change stream and
+// prints every object whose printed form changed (table rows without the
+// header; with json, one object per line) until interrupted.
+func (e *cliEnv) watchObjects(ctx context.Context, st resources.Store, k resources.Kind, name, format string, objs []resources.Object) error {
+	w, ok := e.client().(api.Watcher)
+	if !ok {
+		return newErr(api.CodeUnavailable, "", "this client cannot watch")
+	}
+	wide := format == "wide"
+	switch format {
+	case "json", "table", "", "wide":
+	default:
+		return newErr(api.CodeInvalidArgument, "use --watch with -o table, wide or json", "--watch does not support -o %s", format)
+	}
+	print := func(objs []resources.Object, header bool) {
+		if format == "json" {
+			for _, o := range objs {
+				b, _ := json.Marshal(o)
+				fmt.Fprintln(e.out, string(b))
+			}
+			return
+		}
+		var buf bytes.Buffer
+		resourceTable(&buf, k, objs, wide)
+		out := buf.String()
+		if !header {
+			_, out, _ = strings.Cut(out, "\n")
+		}
+		fmt.Fprint(e.out, out)
+	}
+	fingerprint := func(o resources.Object) string {
+		if format == "json" {
+			b, _ := json.Marshal(o)
+			return string(b)
+		}
+		var b strings.Builder
+		for _, c := range resources.Cells(k.Columns, o) {
+			b.WriteString(c.Text + "\x00")
+		}
+		return b.String()
+	}
+	seen := map[string]string{}
+	for _, o := range objs {
+		seen[o.Metadata.Name] = fingerprint(o)
+	}
+	print(objs, true)
+	headerDone := len(objs) > 0 && format != "json"
+
+	changed := make(chan struct{}, 1)
+	errc := make(chan error, 1)
+	go func() {
+		errc <- w.Watch(ctx, func(runtime.Change) error {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+			return nil
+		})
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-errc:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		case <-changed:
+		}
+		// Changes come in bursts (a reconcile sets several fields): list once.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(200 * time.Millisecond):
+		}
+		var now []resources.Object
+		if name != "" {
+			o, err := st.Get(ctx, k.Name, name)
+			if err != nil {
+				continue
+			}
+			now = []resources.Object{o}
+		} else {
+			var err error
+			if now, err = st.List(ctx, k.Name); err != nil {
+				continue
+			}
+		}
+		var diff []resources.Object
+		for _, o := range now {
+			if f := fingerprint(o); seen[o.Metadata.Name] != f {
+				seen[o.Metadata.Name] = f
+				diff = append(diff, o)
+			}
+		}
+		if len(diff) > 0 {
+			print(diff, !headerDone)
+			headerDone = format != "json"
+		}
+	}
 }
 
 func newDescribeCmd(e *cliEnv) *cobra.Command {

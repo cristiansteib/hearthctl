@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	goruntime "runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -168,6 +169,9 @@ func (e *cliEnv) spawnController(name string) *execpkg.Cmd {
 	cmd := execpkg.Command(exe, args...)
 	cmd.Args[0] = "hearthctl" // ps shows `hearthctl controller-host <name>`, not /proc/self/exe
 	cmd.Stderr = e.err
+	// The process asks the daemon for the secrets its spec refers to; it
+	// is not told where the data key is.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "CREDENTIALS_DIRECTORY=") })
 	return cmd
 }
 
@@ -189,9 +193,7 @@ func newControllerHostCmd(e *cliEnv) *cobra.Command {
 			debug.SetGCPercent(50)
 			out := os.Stdout
 			os.Stdout = os.Stderr // stray prints must never corrupt the protocol
-			return runtime.ServeHost(context.Background(), runtime.HostOptions{
-				In: os.Stdin, Out: out, Log: e.err, Secrets: e.store(),
-			})
+			return runtime.ServeHost(context.Background(), runtime.HostOptions{In: os.Stdin, Out: out, Log: e.err})
 		},
 	}
 	return annotate(cmd, "no", false, "")

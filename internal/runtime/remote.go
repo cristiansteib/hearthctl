@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/cristiansteib/hearthctl/internal/procstat"
+	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
 
 // Process isolation: with ManagerOptions.Spawn set, each controller runs in
@@ -42,7 +43,7 @@ type ProcessStatser interface {
 }
 
 // hostProtocol is bumped on any incompatible change to wireMsg.
-const hostProtocol = 1
+const hostProtocol = 2
 
 // wireMsg is one line of the parent/child protocol.
 type wireMsg struct {
@@ -57,6 +58,12 @@ type wireMsg struct {
 	LogLevel string   `json:"logLevel,omitempty"` // init, configure
 	Spec     *string  `json:"spec,omitempty"`     // init, configure: YAML; nil means no spec
 	Req      *Request `json:"req,omitempty"`      // reconcile, enqueue
+
+	// child -> parent requests (getSecret, getEvents) and their answers
+	Secret string     `json:"secret,omitempty"` // getSecret: name
+	Value  []byte     `json:"value,omitempty"`  // answer to getSecret
+	Since  *time.Time `json:"since,omitempty"`  // getEvents
+	Events []Event    `json:"events,omitempty"` // answer to getEvents
 
 	// child -> parent
 	Err          string          `json:"err,omitempty"`
@@ -83,6 +90,12 @@ const (
 	opCondition = "condition"
 	opDetails   = "details"
 	opEvent     = "event"
+	// A controller asks the daemon (its API server) for what it may read:
+	// a secret its spec refers to, or the events since a time. The daemon
+	// replies with opAnswer and the same ID (the child's own ID space).
+	opGetSecret = "getSecret"
+	opGetEvents = "getEvents"
+	opAnswer    = "answer"
 )
 
 // remoteError is a reconcile error reported by a child process.
@@ -194,8 +207,14 @@ type remoteController struct {
 	grace  time.Duration
 
 	stats procstat.Tracker
+	// idle > 0 makes the process on demand: it ends after idle without a
+	// call and the next call starts a new one.
+	idle time.Duration
 
 	mu      sync.Mutex
+	busy    int         // calls in flight
+	idleT   *time.Timer // ends the process when it fires
+	retired bool        // the last process ended because it was idle
 	ch      *child
 	spec    *string
 	sources bool
@@ -235,6 +254,7 @@ func (r *remoteController) Configure(decode func(v any) error) error {
 		s := string(b)
 		spec = &s
 	}
+	defer r.enter()()
 	c, fresh, err := r.process(spec)
 	if err != nil {
 		return err
@@ -271,6 +291,7 @@ func (r *remoteController) Sources() []Source {
 }
 
 func (r *remoteController) Reconcile(ctx context.Context, req Request) (Result, error) {
+	defer r.enter()()
 	r.mu.Lock()
 	spec := r.spec
 	r.mu.Unlock()
@@ -289,6 +310,40 @@ func (r *remoteController) Reconcile(ctx context.Context, req Request) (Result, 
 	return Result{RequeueAfter: rep.RequeueAfter}, replyError(rep)
 }
 
+// enter marks a call in flight; the returned func ends it and, for an
+// on-demand controller, arms the idle timer that ends the process.
+func (r *remoteController) enter() func() {
+	r.mu.Lock()
+	r.busy++
+	if r.idleT != nil {
+		r.idleT.Stop()
+		r.idleT = nil
+	}
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.busy--
+		if r.idle > 0 && r.busy == 0 && !r.closed && r.ch != nil {
+			r.idleT = time.AfterFunc(r.idle, r.retire)
+		}
+	}
+}
+
+// retire ends an idle on-demand process; the next call starts a new one.
+func (r *remoteController) retire() {
+	r.mu.Lock()
+	c := r.ch
+	if r.busy > 0 || r.closed || c == nil {
+		r.mu.Unlock()
+		return
+	}
+	r.ch, r.retired, r.idleT = nil, true, nil
+	r.mu.Unlock()
+	r.deps.Log.Debug("controller process idle; ending it", "pid", c.cmd.Process.Pid)
+	r.end(c)
+}
+
 // Close stops the process: stdin is closed so it exits on its own, and it is
 // killed if it has not after grace.
 func (r *remoteController) Close() error {
@@ -296,10 +351,20 @@ func (r *remoteController) Close() error {
 	r.closed = true
 	c := r.ch
 	r.ch = nil
+	if r.idleT != nil {
+		r.idleT.Stop()
+		r.idleT = nil
+	}
 	r.mu.Unlock()
 	if c == nil {
 		return nil
 	}
+	r.end(c)
+	return nil
+}
+
+// end closes c's stdin and waits for it to exit, killing it after grace.
+func (r *remoteController) end(c *child) {
 	c.stopping.Store(true)
 	_ = c.in.Close()
 	select {
@@ -308,7 +373,6 @@ func (r *remoteController) Close() error {
 		_ = c.cmd.Process.Kill()
 		<-c.done
 	}
-	return nil
 }
 
 func (r *remoteController) kill(c *child, why string) {
@@ -376,8 +440,9 @@ func (r *remoteController) start() (*child, error) {
 		return nil, fmt.Errorf("start controller process: %w", err)
 	}
 	c := &child{cmd: cmd, in: in, enc: json.NewEncoder(in), done: make(chan struct{}), waiting: map[uint64]chan wireMsg{}}
-	restart := r.spawned > 0
+	restart := r.spawned > 0 && !r.retired // an idle exit is not a restart
 	r.spawned++
+	r.retired = false
 	r.stats.Attach(cmd.Process.Pid, restart)
 	go r.sampleLoop(c)
 	go r.readLoop(c, out)
@@ -457,7 +522,41 @@ func (r *remoteController) handle(c *child, m wireMsg) {
 		if enq != nil && m.Req != nil {
 			enq(*m.Req)
 		}
+	case opGetSecret, opGetEvents:
+		go func() { _ = c.send(r.answer(m)) }()
 	}
+}
+
+// answer serves a controller's request: only the secrets its spec refers
+// to (deps.Secrets is the controller's secretScope), and recent events.
+func (r *remoteController) answer(m wireMsg) wireMsg {
+	a := wireMsg{Op: opAnswer, ID: m.ID}
+	var err error
+	switch m.Op {
+	case opGetSecret:
+		if r.deps.Secrets == nil {
+			err = ErrNoSecrets
+		} else {
+			a.Value, err = r.deps.Secrets.Get(m.Secret)
+		}
+		if errors.Is(err, secrets.ErrNotFound) {
+			a.ErrKind = "notFound"
+		}
+	case opGetEvents:
+		if r.deps.Events == nil {
+			err = errors.New("events are not available")
+		} else {
+			var since time.Time
+			if m.Since != nil {
+				since = *m.Since
+			}
+			a.Events, err = r.deps.Events.EventsSince(since)
+		}
+	}
+	if err != nil {
+		a.Err = err.Error()
+	}
+	return a
 }
 
 // remoteSource delivers the child's source events to the manager's queue.

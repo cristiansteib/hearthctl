@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -149,6 +150,9 @@ type runner struct {
 	dryRun bool
 	cancel context.CancelFunc
 	exited chan struct{} // closed when the worker and all sources returned
+	scope  *secretScope  // the secrets its current spec refers to
+	// timeout bounds one Reconcile (Registration.ReconcileTimeout or the default).
+	timeout time.Duration
 
 	specKey string // last spec handed to Configure (main loop only)
 	resync  atomic.Int64
@@ -357,7 +361,8 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 		core.setSpecError(fmt.Errorf("state dir: %w", err))
 		return
 	}
-	ctrl, err := m.instantiate(log, reg, cc, Deps{Log: log, Status: core, Secrets: m.opts.Secrets, StateDir: stateDir, DryRun: dry})
+	scope := newSecretScope(m.opts.Secrets, reg)
+	ctrl, err := m.instantiate(log, reg, cc, Deps{Log: log, Status: core, Secrets: scope, StateDir: stateDir, DryRun: dry, Events: m}, scope)
 	var srcs []Source
 	if err == nil {
 		err = safeCall(log, "sources", func() error { srcs = ctrl.Sources(); return nil })
@@ -373,7 +378,8 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 	r := &runner{
 		name: reg.Name, ctrl: ctrl, core: core, log: log, dryRun: dry,
 		q: newWorkQueue(m.tun.queue), cancel: cancel, exited: make(chan struct{}),
-		specKey: specKey(cc), finCh: make(chan struct{}),
+		specKey: specKey(cc), finCh: make(chan struct{}), scope: scope,
+		timeout: cmp.Or(reg.ReconcileTimeout, m.tun.reconcileTimeout),
 	}
 	r.resync.Store(int64(m.resyncOf(r)))
 
@@ -390,6 +396,10 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 	for _, s := range srcs {
 		addSource(s, r.q.Add)
 	}
+	if len(reg.Watches) > 0 {
+		unwatch := m.watchSource(reg.Name, reg.Watches, r.q.Add)
+		wg.Go(func() { <-rctx.Done(); unwatch() })
+	}
 	go func() { wg.Wait(); close(r.exited) }()
 
 	r.q.Add(Request{Key: DefaultKey, Reason: "start"})
@@ -401,13 +411,17 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 }
 
 // instantiate builds a controller with reg's factory, or a process proxy
-// when Spawn is set, and configures it from cc.
-func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.ControllerConfig, deps Deps) (Controller, error) {
+// when Spawn is set (unless it runs in the daemon), and configures it from
+// cc; scope then allows the secrets that spec refers to.
+func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.ControllerConfig, deps Deps, scope *secretScope) (Controller, error) {
 	var ctrl Controller
 	err := safeCall(log, "factory", func() error {
-		if m.opts.Spawn != nil {
+		if m.opts.Spawn != nil && reg.Process != ProcessInDaemon {
 			rc := newRemoteController(reg, deps, m.opts.Spawn, m.logLevel)
 			rc.grace = m.tun.processGrace
+			if reg.Process == ProcessOnDemand {
+				rc.idle = cmp.Or(reg.IdleExit, defaultIdleExit)
+			}
 			ctrl = rc
 			return nil
 		}
@@ -420,11 +434,18 @@ func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.Cont
 	if err == nil {
 		err = safeCall(log, "configure", func() error { return ctrl.Configure(decoder(cc)) })
 	}
+	if err == nil {
+		err = scope.update(decoder(cc))
+	}
 	if err != nil {
 		closeController(ctrl)
 	}
 	return ctrl, err
 }
+
+// defaultIdleExit is how long an on-demand controller process outlives its
+// last reconcile.
+const defaultIdleExit = 30 * time.Second
 
 // closeController ends a controller's process, if it has one.
 func closeController(c Controller) {
@@ -539,6 +560,9 @@ func (m *Manager) applyPending(r *runner) {
 		return
 	}
 	err := safeCall(r.log, "configure", func() error { return r.ctrl.Configure(decoder(*cc)) })
+	if err == nil {
+		err = r.scope.update(decoder(*cc))
+	}
 	if err != nil {
 		r.log.Warn("spec rejected; keeping previous", "err", err)
 	}
@@ -551,7 +575,7 @@ func (m *Manager) reconcile(ctx context.Context, r *runner, req Request) {
 	defer r.busySince.Store(0)
 	r.core.beginReconcile()
 
-	rctx, cancel := context.WithTimeout(ctx, m.tun.reconcileTimeout)
+	rctx, cancel := context.WithTimeout(ctx, r.timeout)
 	var res Result
 	start := time.Now()
 	err := safeCall(r.log, "reconcile", func() (err error) {
@@ -649,10 +673,10 @@ func (m *Manager) stuck() string {
 	if last := m.loopBeat.Load(); time.Duration(now-last) > m.tun.loopStale {
 		return "main loop unresponsive for " + time.Duration(now-last).Round(time.Second).String()
 	}
-	limit := m.tun.reconcileTimeout + m.tun.watchdogGrace
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	check := func(r *runner) string {
+		limit := cmp.Or(r.timeout, m.tun.reconcileTimeout) + m.tun.watchdogGrace
 		if b := r.busySince.Load(); b != 0 && time.Duration(now-b) > limit {
 			return "controller " + r.name + " stuck in Reconcile"
 		}
@@ -934,7 +958,8 @@ func (m *Manager) Check(ctx context.Context, name string) (ControllerStatus, err
 
 	log := m.log.With("controller", name, "check", true)
 	ms := NewMemoryStatus(name, reg.Description)
-	ctrl, err := m.instantiate(log, reg, cc, Deps{Log: log, Status: ms, Secrets: m.opts.Secrets, StateDir: stateDir, DryRun: true})
+	scope := newSecretScope(m.opts.Secrets, reg)
+	ctrl, err := m.instantiate(log, reg, cc, Deps{Log: log, Status: ms, Secrets: scope, StateDir: stateDir, DryRun: true, Events: m}, scope)
 	if err != nil {
 		return ControllerStatus{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 	}

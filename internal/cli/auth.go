@@ -16,6 +16,8 @@ import (
 	"golang.org/x/term"
 
 	"github.com/cristiansteib/hearthctl/internal/api"
+	"github.com/cristiansteib/hearthctl/internal/controllers/backup"
+	"github.com/cristiansteib/hearthctl/internal/controllers/notifier"
 	"github.com/cristiansteib/hearthctl/internal/providers/cloudflare"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
@@ -264,27 +266,38 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 	status.Flags().BoolVar(&offline, "offline", false, "do not call the Cloudflare API (report stored state only)")
 
 	remove := &cobra.Command{
-		Use: "remove <provider>", Short: "Delete a stored credential (provider: cloudflare)", Args: cobra.ExactArgs(1),
+		Use: "remove <provider|secret/name>", Short: "Delete a stored credential (cloudflare, telegram, gdrive, or secret/<name>)", Args: cobra.ExactArgs(1),
 		RunE: e.runE(func(cmd *cobra.Command, args []string) error {
-			if args[0] != providerCloudflare {
-				return newErr(api.CodeNotFound, "supported providers: cloudflare", "unknown provider %q", args[0])
+			name, ok := map[string]string{
+				providerCloudflare: secrets.CloudflareToken,
+				"telegram":         notifier.DefaultTelegramSecret,
+				"gdrive":           backup.DefaultGDriveSecret,
+			}[args[0]]
+			if s, isSecret := strings.CutPrefix(args[0], "secret/"); isSecret && s != "" {
+				name, ok = s, true
+			}
+			if !ok {
+				return newErr(api.CodeNotFound, "use cloudflare, telegram, gdrive or secret/<name> (see `hearthctl get secrets`)", "unknown provider %q", args[0])
 			}
 			creds, err := e.credentials(cmd.Context())
 			if err != nil {
 				return err
 			}
 			removed := true
-			if err := creds.del(secrets.CloudflareToken); err != nil {
+			if err := creds.del(name); err != nil {
 				if !errors.Is(err, secrets.ErrNotFound) {
 					return err
 				}
 				removed = false
 			}
-			return e.p().emit(AuthRemoveOutput{Provider: providerCloudflare, Removed: removed, Via: creds.via}, func(w io.Writer) {
-				if removed {
+			return e.p().emit(AuthRemoveOutput{Provider: args[0], Removed: removed, Via: creds.via}, func(w io.Writer) {
+				switch {
+				case !removed:
+					fmt.Fprintf(w, "no %s secret was stored\n", name)
+				case args[0] == providerCloudflare:
 					fmt.Fprintln(w, "cloudflare token removed (revoke it in the Cloudflare dashboard too)")
-				} else {
-					fmt.Fprintln(w, "no cloudflare token was stored")
+				default:
+					fmt.Fprintf(w, "secret %s removed (revoke it at the provider too)\n", name)
 				}
 			})
 		}),
@@ -294,6 +307,9 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 		annotate(cf, "optional", true, "AuthCloudflareOutput"),
 		annotate(status, "optional", false, "AuthStatusOutput"),
 		annotate(remove, "optional", true, "AuthRemoveOutput"),
+		newAuthTelegramCmd(e),
+		newAuthGDriveCmd(e),
+		newAuthSecretCmd(e),
 		newRotateKeyCmd(e),
 	)
 	return g

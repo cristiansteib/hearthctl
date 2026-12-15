@@ -79,6 +79,40 @@ func (c *client) Events(ctx context.Context, controller string, limit int) ([]ru
 	return out, c.do(ctx, http.MethodGet, p, nil, &out)
 }
 
+// Watch follows GET /v1/watch (see Watcher).
+func (c *client) Watch(ctx context.Context, f func(runtime.Change) error) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://hearthctl"+PathWatch, nil)
+	if err != nil {
+		return &Error{Code: CodeInternal, Message: err.Error()}
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return c.transportError(ctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return &Error{Code: codeForStatus(resp.StatusCode), Message: fmt.Sprintf("watch: HTTP %d", resp.StatusCode)}
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var ch runtime.Change
+		if err := dec.Decode(&ch); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return &Error{Code: CodeUnavailable, Message: "watch stream ended: " + err.Error(), Hint: "run the command again"}
+		}
+		if ch.Type == ChangeBookmark {
+			continue
+		}
+		if err := f(ch); err != nil {
+			return err
+		}
+	}
+}
+
+var _ Watcher = (*client)(nil)
+
 func (c *client) Reload(ctx context.Context) (Health, error) {
 	var h Health
 	return h, c.do(ctx, http.MethodPost, PathReload, nil, &h)

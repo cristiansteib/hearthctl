@@ -25,7 +25,7 @@ wait_for() {
 	fail "$d (timed out after ${t}s)"
 }
 # alice's login shell also talks to fakeworld (the CLI verifies tokens / checks releases itself).
-as_alice() { su - alice -c "export HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 HEARTHCTL_UPDATE_API_BASE=$FW/gh HEARTHCTL_RELEASE_BASE=$FW/releases/download; $*"; }
+as_alice() { su - alice -c "export HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 HEARTHCTL_UPDATE_API_BASE=$FW/gh HEARTHCTL_RELEASE_BASE=$FW/releases/download HEARTHCTL_TELEGRAM_API_BASE=$FW/tg; $*"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 health_version() { curl -s --unix-socket "$SOCK" http://x/v1/health | json 'd["version"]'; }
 cf_record() { curl -s "$FW/_ctl/cf/records" | json "[r['content'] for r in d if r['name']=='home.example.com' and r['type']=='A'][0]"; }
@@ -104,8 +104,13 @@ Environment=HEARTHCTL_UPDATE_API_BASE=$FW/gh
 Environment=HEARTHCTL_RELEASE_BASE=$FW/releases/download
 Environment=HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4
 Environment=HEARTHCTL_UPDATE_STABILITY=5s
+Environment=HEARTHCTL_TELEGRAM_API_BASE=$FW/tg
 EOF
 done
+# The local backup destination, as an admin would allow it.
+# The directory exists when the service starts (chowned once the user exists).
+install -d -m 0700 /var/backups/hearthctl
+printf '[Service]\nReadWritePaths=-/var/backups/hearthctl\n' >/etc/systemd/system/hearthctl.service.d/backup.conf
 printf '[Service]\nWatchdogSec=10s\n' >/etc/systemd/system/hearthctl.service.d/watchdog.conf
 
 log "install with curl | sh (as root, admin alice)"
@@ -177,13 +182,55 @@ curl -fs -X POST -d 5.6.7.8 "$FW/_ctl/ip" >/dev/null
 writes=$(curl -s "$FW/_ctl/cf/writes" | json 'len(d)')
 [ "$writes" = 2 ] && ok "exactly 2 Cloudflare writes so far (no churn)" || fail "unexpected CF writes: $writes"
 
+log "node, notifier (telegram), backup, watch"
+# A throwaway age public key (its identity was discarded): the snapshot only has to be encrypted.
+AGE_RECIPIENT=age1vjczatsph8kjz83a0fsw62zgs8qtxg0gmv0up4lxxtgwry6fsveqagcgct
+as_alice "hearthctl enable node" >/dev/null || fail "enable node"
+wait_for 20 "node observed" bash -c "hearthctl get node --json | grep -q totalBytes"
+as_alice "hearthctl get node --json" | json 'd["items"][0]["status"]["memory"]["totalBytes"] > 0' | grep -x True >/dev/null && ok "get node: memory observed (node runs in the daemon)" || fail "get node: $(as_alice 'hearthctl get node' 2>&1)"
+as_alice "printf wrong:token | hearthctl auth telegram --token-stdin --json" >/dev/null 2>&1 && fail "bad telegram token accepted" || ok "bad telegram token refused"
+tg=$(as_alice "printf %s 123456:e2e-bot-token | hearthctl auth telegram --token-stdin --json") || fail "auth telegram: $tg"
+[ "$(echo "$tg" | json 'd["bot"], d["chats"][0]["id"], d["via"]')" = "@e2e_bot 4242 daemon" ] && ok "auth telegram verified the bot, listed the chat, stored via daemon" || fail "auth telegram: $tg"
+grep -c 'e2e-bot-token' /var/lib/hearthctl/credentials/telegram-bot-token.enc >/dev/null && fail "telegram token in plaintext" || ok "  telegram-bot-token.enc encrypted"
+printf 'apiVersion: hearthctl/v1\nkind: Receiver\nmetadata: {name: alice}\nspec: {telegram: {chatID: "4242"}, match: {kinds: [Warning]}}\n' >/tmp/receiver.yaml
+as_alice "hearthctl apply -f /tmp/receiver.yaml" >/dev/null && ok "Receiver applied" || fail "apply receiver: $(as_alice 'hearthctl apply -f /tmp/receiver.yaml' 2>&1)"
+as_alice "hearthctl enable notifier" >/dev/null || fail "enable notifier"
+as_alice "timeout 40 hearthctl get node --watch -o json" >/tmp/watch.out 2>&1 &
+watch_pid=$!
+sleep 2
+as_alice "hearthctl patch ctl node -p '{\"spec\":{\"settings\":{\"interval\":\"10s\",\"thresholds\":{\"diskUsedPercent\":0.01}}}}'" >/dev/null || fail "patch node thresholds: $(as_alice "hearthctl patch ctl node -p '{\"spec\":{\"settings\":{\"interval\":\"10s\",\"thresholds\":{\"diskUsedPercent\":0.01}}}}'" 2>&1)"
+wait_for 40 "DiskPressure warning delivered to telegram" bash -c "curl -s $FW/_ctl/tg/messages | grep -q DiskPressure"
+[ "$(curl -s $FW/_ctl/tg/messages | json 'd[0]["chat_id"]')" = 4242 ] && ok "  sent to chat 4242" || fail "chat: $(curl -s $FW/_ctl/tg/messages)"
+wait_for 40 "get --watch printed the node change" grep -q DiskPressure /tmp/watch.out
+kill "$watch_pid" 2>/dev/null || true
+wait_for 40 "notifier process retired when idle" bash -c "[ \"\$(hearthctl get ctl notifier -o jsonpath='{.status.process.pid}')\" = 0 ]"
+journalctl -u hearthctl --no-pager | grep -q 'e2e-bot-token' && fail "telegram token in the journal" || ok "telegram token never logged"
+n=$(curl -s $FW/_ctl/tg/messages | json 'len(d)')
+as_alice "hearthctl reconcile ctl/notifier --wait 30s" >/dev/null || true
+[ "$(curl -s $FW/_ctl/tg/messages | json 'len(d)')" = "$n" ] && ok "  no repeat within repeatInterval" || fail "warning repeated"
+as_alice "hearthctl patch ctl node -p '{\"spec\":{\"settings\":{\"thresholds\":{\"diskUsedPercent\":99.99}}}}'" >/dev/null || fail "patch node back"
+wait_for 40 "DiskPressureResolved delivered" bash -c "curl -s $FW/_ctl/tg/messages | grep -q DiskPressureResolved"
+
+chown hearthctl:hearthctl /var/backups/hearthctl
+printf 'apiVersion: hearthctl/v1\nkind: Backup\nmetadata: {name: config}\nspec:\n  paths: [/etc/hearthctl]\n  destination: {local: {path: /var/backups/hearthctl}}\n  encryption: {recipients: [%s]}\n  retention: {keepLast: 1}\n' "$AGE_RECIPIENT" >/tmp/backup.yaml
+as_alice "hearthctl apply -f /tmp/backup.yaml" >/dev/null && ok "Backup applied" || fail "apply backup: $(as_alice 'hearthctl apply -f /tmp/backup.yaml' 2>&1)"
+as_alice "hearthctl enable backup" >/dev/null || fail "enable backup"
+wait_for 30 "first snapshot written" bash -c "ls /var/backups/hearthctl/config/config-*.tar.gz.age"
+grep -q apiVersion /var/backups/hearthctl/config/config-*.tar.gz.age && fail "snapshot not encrypted" || ok "  snapshot encrypted"
+head -c 21 /var/backups/hearthctl/config/config-*.tar.gz.age | grep -q 'age-encryption.org/v1' && ok "  age format" || fail "not an age file"
+sleep 1.1
+as_alice "hearthctl reconcile ctl/backup --wait 60s" >/dev/null || fail "manual backup"
+[ "$(ls /var/backups/hearthctl/config | wc -l)" = 1 ] && ok "  retention keepLast 1 rotated the old snapshot" || fail "snapshots: $(ls /var/backups/hearthctl/config)"
+[ "$(as_alice "hearthctl get bk config -o jsonpath='{.status.phase}'")" = Succeeded ] && ok "  get bk: Succeeded" || fail "backup status: $(as_alice 'hearthctl describe bk config' 2>&1 | tail -5)"
+as_alice "hearthctl disable notifier && hearthctl disable backup" >/dev/null
+
 log "storage: encrypted secrets, JSONC state, key rotation"
 HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json | json 'd["providers"][0]["verified"]' | grep -x True >/dev/null && ok "root auth status unseals the key (systemd-creds) and verifies the token" || fail "root auth status: $(HEARTHCTL_CLOUDFLARE_API_BASE=$FW/cf/client/v4 hearthctl auth status --json 2>&1)"
 no_token_on_disk
 state_files_jsonc /var/lib/hearthctl/status.jsonc /var/lib/hearthctl/ddns/cache.jsonc
 kid_before=$(enc_kid)
 rk=$(hearthctl auth rotate-key --json 2>&1) || fail "rotate-key: $rk"
-echo "$rk" | json 'd["rotated"]==1 and d["restarted"] and d["keyStorage"].startswith("sealed with systemd-creds")' | grep -x True >/dev/null && ok "auth rotate-key: 1 secret re-encrypted, daemon restarted ($(echo "$rk" | json 'd["keyStorage"]'))" || fail "rotate-key output: $rk"
+echo "$rk" | json 'd["rotated"]==2 and d["restarted"] and d["keyStorage"].startswith("sealed with systemd-creds")' | grep -x True >/dev/null && ok "auth rotate-key: 2 secrets re-encrypted (cloudflare, telegram), daemon restarted ($(echo "$rk" | json 'd["keyStorage"]'))" || fail "rotate-key output: $rk"
 kid_after=$(enc_kid)
 [ "$kid_before" != "$kid_after" ] && [ "$kid_after" = "$(echo "$rk" | json 'd["keyId"]')" ] && ok "  token re-encrypted under the new key ($kid_before -> $kid_after)" || fail "kid: $kid_before -> $kid_after"
 left=$(find /etc/hearthctl /var/lib/hearthctl/credentials \( -name '*.next' -o -name '.*.tmp-*' \) -print)

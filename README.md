@@ -56,7 +56,12 @@ That is the last time you need sudo. (Log out and back in once, so your new
 
 - **Dynamic DNS (Cloudflare):** available. Keeps your records pointed at this host.
 - **Self-update:** available. Signed releases, with automatic rollback.
-- **Backups:** coming next.
+- **Node health:** available. Memory, disk, temperature, under-voltage, a read-only
+  disk, a pending reboot and the clock, as conditions you can `get node`.
+- **Notifications:** available. Warnings, recoveries and reboots to Telegram or a webhook,
+  with no repeats and no history flood.
+- **Backups:** available. Encrypted (age) snapshots on a schedule to a local disk,
+  S3-compatible storage (AWS, R2, B2, MinIO) or Google Drive, with rotation.
 
 ## Safe to forget about
 
@@ -77,8 +82,25 @@ Everything it manages is a resource you can `get`, `describe`, `patch`, `edit` o
 ```sh
 hearthctl status    # health of everything
 hearthctl get rec   # your DNS records: zone, current IP, in sync or not
+hearthctl get node  # this host: memory, disk, temperature, conditions
+hearthctl get events --watch   # follow changes as they happen
 hearthctl tui       # a live terminal UI, k9s-style
 ```
+
+## Hear about it on your phone
+
+```sh
+hearthctl auth telegram        # paste the token from @BotFather; prints your chat id
+hearthctl apply -f - <<'EOF'
+apiVersion: hearthctl/v1
+kind: Receiver
+metadata: {name: me}
+spec: {telegram: {chatID: "<your chat id>"}}
+EOF
+hearthctl enable notifier
+```
+
+The bot token is stored encrypted, and only the notifier process can read it.
 
 ## Works with your AI agents
 

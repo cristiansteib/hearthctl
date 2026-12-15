@@ -42,6 +42,9 @@ func (f *fakeDaemon) Trigger(context.Context, string, time.Duration) (runtime.Co
 }
 func (f *fakeDaemon) Events(string, int) []runtime.Event { return nil }
 func (f *fakeDaemon) Reload() error                      { return nil }
+func (f *fakeDaemon) Watch() (<-chan runtime.Change, func()) {
+	return make(chan runtime.Change), func() {}
+}
 func (f *fakeDaemon) Check(_ context.Context, name string) (runtime.ControllerStatus, error) {
 	f.checkedOK = true
 	if name != "ddns" {
