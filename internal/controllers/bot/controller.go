@@ -10,7 +10,6 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -66,7 +65,10 @@ const (
 // Details is the controller's status details.
 type Details struct {
 	Bot         string     `json:"bot,omitempty"` // @username
+	Node        string     `json:"node,omitempty"`
+	Role        string     `json:"role,omitempty"`
 	State       string     `json:"state"`
+	Relayed     int        `json:"relayed,omitempty"` // commands the leader passed on
 	Handled     int        `json:"handled"`
 	Ignored     int        `json:"ignored"` // from users not allowed, or too old
 	LastCommand *time.Time `json:"lastCommand,omitempty"`
@@ -95,13 +97,14 @@ const maxPairFailures = 5
 func (d Details) StableDetails() any {
 	return struct {
 		Bot   string `json:"bot,omitempty"`
+		Node  string `json:"node,omitempty"`
+		Role  string `json:"role,omitempty"`
 		State string `json:"state"`
-	}{d.Bot, d.State}
+	}{d.Bot, d.Node, d.Role, d.State}
 }
 
 type controller struct {
 	deps runtime.Deps
-	host string
 	http *http.Client
 	// lookupIP finds the public IP when ddns is off (a test replaces it).
 	lookupIP func(context.Context) (string, string)
@@ -115,6 +118,8 @@ type controller struct {
 	// pairFailures counts wrong /pair codes per code hash.
 	pairFailures map[string]int
 	botID        int64
+	// taken: relayed commands a member has answered (by message id).
+	taken map[int64]time.Time
 }
 
 // New builds the bot. No I/O happens here.
@@ -125,8 +130,7 @@ func New(deps runtime.Deps) runtime.Controller {
 	if deps.Status == nil {
 		deps.Status = runtime.NopStatus{}
 	}
-	host, _ := os.Hostname()
-	return &controller{deps: deps, host: host, lookupIP: cloudflareTrace,
+	return &controller{deps: deps, lookupIP: cloudflareTrace, taken: map[int64]time.Time{},
 		// Longer than the long poll.
 		http: &http.Client{Timeout: pollWait + 20*time.Second},
 		spec: DefaultSpec().withDefaults(), d: Details{State: StateStarting}, recent: map[int64][]time.Time{}, pairFailures: map[string]int{}}
@@ -152,8 +156,15 @@ func (c *controller) Configure(decode func(any) error) error {
 	}
 	c.mu.Lock()
 	c.spec = s.withDefaults()
+	c.d.Node, c.d.Role = c.spec.Node, c.spec.Role
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *controller) snapshot() Spec {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.spec
 }
 
 // Reconcile publishes the listener's state; the listening itself is the
@@ -239,6 +250,20 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 	c.mu.Lock()
 	c.enqueue = enqueue
 	c.mu.Unlock()
+	jobs := make(chan relayJob, 16)
+	go c.relayLoop(ctx, jobs)
+	for ctx.Err() == nil {
+		if c.snapshot().Role == RoleMember {
+			c.memberLoop(ctx)
+		} else {
+			c.leaderLoop(ctx, jobs)
+		}
+	}
+	return nil
+}
+
+// leaderLoop long-polls the bot's messages. It returns when the role changes.
+func (c *controller) leaderLoop(ctx context.Context, jobs chan<- relayJob) {
 	var (
 		offset  int64
 		me      telegram.Bot
@@ -256,6 +281,9 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 		}
 	}
 	for ctx.Err() == nil {
+		if c.snapshot().Role != RoleLeader {
+			return
+		}
 		tok, err := c.token()
 		if err != nil {
 			c.setState(StateNoToken, err.Error())
@@ -280,6 +308,7 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 			c.botID = me.ID
 			c.mu.Unlock()
 			c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
+			c.backFromReboot(ctx, tc)
 		}
 		ups, err := tc.GetUpdates(ctx, offset, pollWait)
 		if err != nil {
@@ -297,8 +326,10 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 		for _, u := range ups {
 			offset = max(offset, u.ID+1)
 			switch {
+			case u.Message != nil && u.Message.Pinned != nil:
+				c.pinNotice(ctx, tc, u.Message)
 			case u.Message != nil:
-				c.handle(ctx, tc, me.Username, u.Message)
+				c.handle(ctx, tc, me.Username, u.Message, jobs)
 			case u.MyChatMember != nil && u.MyChatMember.Joined():
 				c.guard(ctx, tc, u.MyChatMember.Chat)
 			}
@@ -310,7 +341,19 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 			c.deps.Status.SetDetails(d) // the counters (not persisted: StableDetails)
 		}
 	}
-	return nil
+}
+
+// pinNotice deletes the "pinned a message" notice of the leader's own
+// relays, so passing commands on leaves no trace in the chat.
+func (c *controller) pinNotice(ctx context.Context, tc telegram.Client, m *telegram.Message) {
+	c.mu.Lock()
+	mine := m.From != nil && m.From.ID == c.botID
+	c.mu.Unlock()
+	if mine {
+		if err := tc.Delete(ctx, m.Chat.ID, m.ID); err != nil {
+			c.deps.Log.Debug("bot: delete pin notice", "err", err)
+		}
+	}
 }
 
 // pollFailed reports err and waits: long for a conflict or a rejected token
@@ -321,7 +364,7 @@ func (c *controller) pollFailed(err error, backoff *time.Duration, wait func(tim
 	switch {
 	case telegram.IsConflict(err):
 		c.setState(StateConflict, "another host or program reads this bot's messages (a bot has one reader): "+
-			"give each node its own bot (hearthctl auth telegram --secret <name>, then bot spec.botTokenSecretRef)")
+			"only the fleet's leader may; set bot spec.role: member on the other nodes")
 		d = conflictBackoff
 	case telegram.IsUnauthorized(err):
 		c.setState(StateBadToken, "Telegram rejected the bot token: store a new one with hearthctl auth telegram")
@@ -344,69 +387,54 @@ func (c *controller) allowedCount() int {
 	return len(c.spec.AllowedUsers)
 }
 
-// handle answers one message. Only fresh commands from allowed users are
-// run; anything else is dropped without a reply.
-func (c *controller) handle(ctx context.Context, tc telegram.Client, botName string, m *telegram.Message) {
-	c.mu.Lock()
-	spec := c.spec
-	c.mu.Unlock()
+// handle answers one message on the leader: fresh commands from allowed
+// users, run here, passed on to the node they are for, or both.
+func (c *controller) handle(ctx context.Context, tc telegram.Client, botName string, m *telegram.Message, jobs chan<- relayJob) {
+	spec := c.snapshot()
 	now := time.Now()
 	if !c.guard(ctx, tc, m.Chat) {
 		return
 	}
-	cmd, arg, named, ok := parseAddressed(m.Text, botName)
+	a, ok := parseFleet(m.Text, botName)
 	// /start <code> comes from the links `hearthctl telegram setup` prints.
-	if ok && (cmd == "pair" || cmd == "start" && arg != "" && spec.Pairing.active(now)) {
-		c.pair(ctx, tc, spec, m, arg, now)
+	if ok && (a.cmd == "pair" || a.cmd == "start" && a.arg != "" && spec.Pairing.active(now)) {
+		c.pair(ctx, tc, spec, m, a.arg, now)
 		return
 	}
-	if !ok || !inScope(spec.Group, m, named) {
-		return // not a command, or one for another bot or node
+	if !ok {
+		return
 	}
-	allowed := m.From != nil && !m.From.IsBot && slices.Contains(spec.AllowedUsers, m.From.ID)
-	if !allowed || now.Sub(time.Unix(m.Date, 0)) > maxAge {
-		c.mu.Lock()
-		c.d.Ignored++
-		c.mu.Unlock()
-		if !allowed {
-			c.deps.Log.Info("bot: ignored a command from a user not allowed", "chatType", m.Chat.Type)
+	private := m.Chat.Type == "private"
+	if !private && (spec.Group == nil || m.Chat.ID != spec.Group.ChatID) {
+		return
+	}
+	if !c.trusted(spec, m, now) || !c.allow(m.From.ID, now) {
+		return
+	}
+	if private {
+		if a.node != "" && a.node != spec.Node {
+			c.say(ctx, tc, m.Chat.ID, 0, m.ID, "Commands for other nodes work in the fleet group: there I pass them on.")
+			return
 		}
+		c.respond(ctx, tc, botName, spec, a, m, 0)
 		return
 	}
-	if !c.allow(m.From.ID, now) {
+	if a.cmd == "reboot" && a.broadcast(m) {
+		c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "🔁 reboot is for one node at a time: reboot@&lt;node&gt;.")
 		return
 	}
-	s := session{daemon: c.deps.Daemon, host: c.host, botName: botName, group: m.Chat.Type != "private",
-		reconcile: *spec.Reconcile, lookupIP: c.lookupIP}
-	reply := s.run(ctx, cmd, arg)
-	if len(reply) > telegram.MaxText {
-		reply = cut(reply, telegram.MaxText-200) // only plain text is this long
-	}
-	c.deps.Log.Info("bot: command", "command", cmd, "arg", arg)
-	var topic int64
-	if m.IsTopic {
-		topic = m.TopicID // answer in the topic it was asked in
-	}
-	err := tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), reply, topic, m.ID)
-	var ra interface{ RetryAfter() time.Duration }
-	if errors.As(err, &ra) && ra.RetryAfter() > 0 && ra.RetryAfter() <= 30*time.Second {
-		// Telegram's flood control (about 20 messages a minute in a group):
-		// wait as asked, once.
-		t := time.NewTimer(ra.RetryAfter())
+	local, relay := route(spec, a, m)
+	if relay {
+		j := relayJob{tc: tc, m: m, target: a.node, single: !a.broadcast(m)}
 		select {
-		case <-ctx.Done():
-		case <-t.C:
-			err = tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), reply, topic, m.ID)
+		case jobs <- j:
+		default:
+			c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "⚠️ too many commands waiting to be passed on; try again in a minute.")
 		}
-		t.Stop()
 	}
-	if err != nil {
-		c.deps.Log.Warn("bot: reply not sent", "err", err)
+	if local {
+		c.respond(ctx, tc, botName, spec, a, m, 0)
 	}
-	c.mu.Lock()
-	c.d.Handled++
-	c.d.LastCommand = &now
-	c.mu.Unlock()
 }
 
 // allow is a per-user limit of perUserPerMinute commands.
@@ -420,20 +448,6 @@ func (c *controller) allow(user int64, now time.Time) bool {
 	}
 	c.recent[user] = append(ts, now)
 	return true
-}
-
-// inScope says whether a message is for this node. Private chats always are
-// (only allowed users are answered). Of groups, only the configured one is; in a group with topics, this node's
-// topic and General are, and another node's topic only when the command
-// names this bot.
-func inScope(g *Group, m *telegram.Message, named bool) bool {
-	if m.Chat.Type == "private" {
-		return true
-	}
-	if g == nil || m.Chat.ID != g.ChatID {
-		return false
-	}
-	return named || g.TopicID == 0 || !m.IsTopic || m.TopicID == g.TopicID
 }
 
 // guard keeps the bot out of chats it does not belong to: it leaves any
@@ -518,7 +532,7 @@ func (c *controller) pair(ctx context.Context, tc telegram.Client, spec Spec, m 
 			where = "in this topic"
 		}
 	}
-	msg := fmt.Sprintf("✅ <b>%s</b> is paired. I answer only you, and post this node's alerts %s. Try /status.", html.EscapeString(c.host), where)
+	msg := fmt.Sprintf("✅ <b>%s</b> is paired. I answer only you, and post this node's alerts %s. Try /status.", html.EscapeString(spec.Node), where)
 	replyTo := m.ID
 	if created {
 		replyTo = 0 // the command is in General; the welcome opens the new topic
@@ -544,7 +558,7 @@ func (c *controller) settleIn(ctx context.Context, tc telegram.Client, chat tele
 	}
 	created := false
 	if topic == 0 && chat.IsForum && r.CanManageTopics {
-		if id, err := tc.CreateTopic(ctx, chat.ID, c.host, "🖥"); err != nil {
+		if id, err := tc.CreateTopic(ctx, chat.ID, c.snapshot().Node, "🖥"); err != nil {
 			c.deps.Log.Warn("bot: create topic", "err", err)
 		} else {
 			topic, created = id, true

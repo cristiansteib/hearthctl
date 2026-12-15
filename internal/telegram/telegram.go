@@ -155,6 +155,19 @@ func (c Client) GetMe(ctx context.Context) (Bot, error) {
 //
 // topicID, when not 0, is the forum topic (message_thread_id) to write in.
 func (c Client) SendMessage(ctx context.Context, chatID, text string, topicID, replyTo int64) error {
+	_, err := c.Send(ctx, chatID, text, topicID, replyTo)
+	return err
+}
+
+// Send is SendMessage returning the sent message's id (to edit it later).
+func (c Client) Send(ctx context.Context, chatID, text string, topicID, replyTo int64) (int64, error) {
+	m, err := c.SendFull(ctx, chatID, text, topicID, replyTo)
+	return m.ID, err
+}
+
+// SendFull is SendMessage returning the sent message; a reply carries the
+// message it answers (ReplyTo), with its real sender, date and text.
+func (c Client) SendFull(ctx context.Context, chatID, text string, topicID, replyTo int64) (Message, error) {
 	body := map[string]any{"chat_id": chatID, "text": text, "parse_mode": "HTML",
 		"link_preview_options": map[string]bool{"is_disabled": true}}
 	if topicID != 0 {
@@ -163,7 +176,50 @@ func (c Client) SendMessage(ctx context.Context, chatID, text string, topicID, r
 	if replyTo != 0 {
 		body["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
 	}
-	return c.Call(ctx, "sendMessage", body, nil)
+	var m Message
+	err := c.Call(ctx, "sendMessage", body, &m)
+	return m, err
+}
+
+// Note posts plain text silently (no notification) in a chat's main thread
+// (General, in a group with topics) and returns its id.
+func (c Client) Note(ctx context.Context, chatID int64, text string) (int64, error) {
+	var m struct {
+		ID int64 `json:"message_id"`
+	}
+	err := c.Call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "disable_notification": true}, &m)
+	return m.ID, err
+}
+
+// EditText replaces the text (HTML) of a message the bot sent.
+func (c Client) EditText(ctx context.Context, chatID, messageID int64, text string) error {
+	return c.Call(ctx, "editMessageText", map[string]any{"chat_id": chatID, "message_id": messageID, "text": text,
+		"parse_mode": "HTML", "link_preview_options": map[string]bool{"is_disabled": true}}, nil)
+}
+
+// React sets the bot's reaction on a message: one of Telegram's standard
+// reaction emoji (👀, 👌, 👍, ...); "" removes it.
+func (c Client) React(ctx context.Context, chatID, messageID int64, emoji string) error {
+	r := []map[string]string{}
+	if emoji != "" {
+		r = append(r, map[string]string{"type": "emoji", "emoji": emoji})
+	}
+	return c.Call(ctx, "setMessageReaction", map[string]any{"chat_id": chatID, "message_id": messageID, "reaction": r}, nil)
+}
+
+// Pin pins a message without notifying the members.
+func (c Client) Pin(ctx context.Context, chatID, messageID int64) error {
+	return c.Call(ctx, "pinChatMessage", map[string]any{"chat_id": chatID, "message_id": messageID, "disable_notification": true}, nil)
+}
+
+// Unpin unpins one message.
+func (c Client) Unpin(ctx context.Context, chatID, messageID int64) error {
+	return c.Call(ctx, "unpinChatMessage", map[string]any{"chat_id": chatID, "message_id": messageID}, nil)
+}
+
+// Delete deletes a message.
+func (c Client) Delete(ctx context.Context, chatID, messageID int64) error {
+	return c.Call(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}, nil)
 }
 
 // Command is one entry of the bot's command menu.
@@ -206,6 +262,10 @@ type Message struct {
 	// in a forum's General topic has none.
 	TopicID int64 `json:"message_thread_id,omitempty"`
 	IsTopic bool  `json:"is_topic_message,omitempty"`
+	// Pinned is set on the service message that says a message was pinned.
+	Pinned *Message `json:"pinned_message,omitempty"`
+	// ReplyTo is the message this one answers, as Telegram has it.
+	ReplyTo *Message `json:"reply_to_message,omitempty"`
 }
 
 // Update is one incoming update (only messages are asked for).

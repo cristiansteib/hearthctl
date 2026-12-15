@@ -268,14 +268,7 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 	remove := &cobra.Command{
 		Use: "remove <provider|secret/name>", Short: "Delete a stored credential (cloudflare, telegram, gdrive, or secret/<name>)", Args: cobra.ExactArgs(1),
 		RunE: e.runE(func(cmd *cobra.Command, args []string) error {
-			name, ok := map[string]string{
-				providerCloudflare: secrets.CloudflareToken,
-				"telegram":         notifier.DefaultTelegramSecret,
-				"gdrive":           backup.DefaultGDriveSecret,
-			}[args[0]]
-			if s, isSecret := strings.CutPrefix(args[0], "secret/"); isSecret && s != "" {
-				name, ok = s, true
-			}
+			name, ok := credentialName(args[0])
 			if !ok {
 				return newErr(api.CodeNotFound, "use cloudflare, telegram, gdrive or secret/<name> (see `hearthctl get secrets`)", "unknown provider %q", args[0])
 			}
@@ -303,7 +296,39 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 		}),
 	}
 
+	export := &cobra.Command{
+		Use:   "export <provider|secret/name>",
+		Short: "Write a stored credential to stdout, to pipe it to another node (root; never to a terminal)",
+		Long: "Copies a credential from this node to another without showing it, e.g. the fleet's shared bot:\n\n" +
+			"  ssh node-a sudo hearthctl auth export telegram | ssh node-b hearthctl telegram join --token-stdin <code>",
+		Args: cobra.ExactArgs(1),
+		RunE: e.runE(func(cmd *cobra.Command, args []string) error {
+			name, ok := credentialName(args[0])
+			if !ok {
+				return newErr(api.CodeNotFound, "use cloudflare, telegram, gdrive or secret/<name> (see `hearthctl get secrets`)", "unknown provider %q", args[0])
+			}
+			if geteuid() != 0 {
+				return newErr(api.CodePermissionDenied, "sudo hearthctl auth export "+args[0], "exporting a credential needs root (it reads the data key)")
+			}
+			if f, ok := e.out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+				return newErr(api.CodeInvalidArgument, "pipe it: sudo hearthctl auth export "+args[0]+" | ssh <node> hearthctl ... --token-stdin",
+					"refusing to print a credential to a terminal")
+			}
+			v, err := e.encryptedStore().Get(name)
+			if errors.Is(err, secrets.ErrNotFound) {
+				return newErr(api.CodeNotFound, "", "no %s secret is stored", name)
+			}
+			if err != nil {
+				return err
+			}
+			defer clear(v)
+			_, err = e.out.Write(v)
+			return err
+		}),
+	}
+
 	g.AddCommand(
+		annotate(export, "no", false, ""),
 		annotate(cf, "optional", true, "AuthCloudflareOutput"),
 		annotate(status, "optional", false, "AuthStatusOutput"),
 		annotate(remove, "optional", true, "AuthRemoveOutput"),
@@ -313,4 +338,18 @@ func newAuthCmd(e *cliEnv) *cobra.Command {
 		newRotateKeyCmd(e),
 	)
 	return g
+}
+
+// credentialName maps a provider (cloudflare, telegram, gdrive) or
+// secret/<name> to the stored secret's name.
+func credentialName(arg string) (string, bool) {
+	if s, ok := strings.CutPrefix(arg, "secret/"); ok && s != "" {
+		return s, true
+	}
+	name, ok := map[string]string{
+		providerCloudflare: secrets.CloudflareToken,
+		"telegram":         notifier.DefaultTelegramSecret,
+		"gdrive":           backup.DefaultGDriveSecret,
+	}[arg]
+	return name, ok
 }

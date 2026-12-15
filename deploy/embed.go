@@ -15,10 +15,14 @@ import (
 var Systemd embed.FS
 
 // StaleUnits lists the units installed in dir that differ from the ones this
-// binary carries: after a self-update replaced the binary, its units are
-// refreshed (see `hearthctl install --refresh-units`). Units not installed
-// at all (hearthctl not run as a service) are not reported.
+// binary carries, or that it carries and are missing: after a self-update
+// replaced the binary, its units are refreshed (see `hearthctl install
+// --refresh-units`). Nothing is reported when hearthctl does not run as a
+// service (no hearthctl.service in dir).
 func StaleUnits(dir string) []string {
+	if _, err := os.Stat(filepath.Join(dir, "hearthctl.service")); err != nil {
+		return nil
+	}
 	ents, err := fs.ReadDir(Systemd, "systemd")
 	if err != nil {
 		return nil
@@ -30,7 +34,7 @@ func StaleUnits(dir string) []string {
 			continue
 		}
 		have, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err == nil && !bytes.Equal(have, want) {
+		if err != nil || !bytes.Equal(have, want) {
 			out = append(out, e.Name())
 		}
 	}

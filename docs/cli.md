@@ -46,7 +46,10 @@ root.
 |---|---|
 | `hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]` | store a Cloudflare token (through the daemon) |
 | `hearthctl auth status` | provider, whether a token is stored, its source, verification, and zones (never the token) |
-| `hearthctl telegram setup [--token-stdin] [--wait 10m]` | connect this node to Telegram in one step: store its bot token (or BotFather's whole message), set the bot's photo, description and menu, then pair with the one-time link it prints (a group topic, created for the node, or your private chat): the owner, the place and the alerts Receiver are written in one config update |
+| `hearthctl telegram setup [--token-stdin] [--node NAME] [--wait 10m]` | connect this node to Telegram in one step: store its bot token (or BotFather's whole message), set the bot's photo, description and menu, then pair with the one-time link it prints (a group topic, created for the node, or your private chat): the owner, the place and the alerts Receiver are written in one config update |
+| `hearthctl telegram join <code> [--token-stdin] [--node NAME] [--topic ID]` | join the fleet group as a member with the shared bot token and the leader's join code: makes (or reuses) this node's topic, and writes the bot (member), the notifier and its Receiver |
+| `hearthctl telegram join-code` | print the join code for this node's group |
+| `hearthctl auth export <provider\|secret/name>` | root only; writes a stored secret's value to a pipe (never a terminal), e.g. `sudo hearthctl auth export telegram \| ssh other hearthctl telegram join … --token-stdin` |
 | `hearthctl auth telegram [--token-stdin] [--secret NAME]` | store a Telegram bot token for the notifier (verified with Telegram first); lists the bot's recent chats and their ids |
 | `hearthctl auth gdrive --client-id ID [--client-secret-stdin]` | authorise Google Drive for backups (device flow, scope `drive.file`) |
 | `hearthctl auth secret <name> [--from-stdin]` | store any secret a spec refers to (S3 secret key, webhook URL) |

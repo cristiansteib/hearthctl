@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +19,6 @@ import (
 
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
-	"github.com/cristiansteib/hearthctl/internal/telegram"
 )
 
 const token = "123:SECRET"
@@ -33,6 +34,10 @@ type fakeTelegram struct {
 	nextID   int64
 	left     []any // leaveChat chat ids
 	calls    []string
+	msgs     map[int64]map[string]any // every pushed message, by id
+	pinned   map[string]any           // the group's pinned message (getChat)
+	reacts   []string                 // "<message id>:<emoji>"
+	deleted  []any
 }
 
 func (f *fakeTelegram) push(from int64, chatType, text string, age time.Duration) {
@@ -58,7 +63,34 @@ func (f *fakeTelegram) pushTopic(from int64, chatType, text string, age time.Dur
 	if topic != 0 {
 		msg["message_thread_id"], msg["is_topic_message"] = topic, true
 	}
+	if f.msgs == nil {
+		f.msgs = map[int64]map[string]any{}
+	}
+	f.msgs[f.nextID] = msg
 	f.queue = append(f.queue, map[string]any{"update_id": f.nextID, "message": msg})
+}
+
+// pinAs sets the group's pinned message, as the leader would (for a member).
+func (f *fakeTelegram) pinAs(id, from int64, text string, age time.Duration, topic int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pinned = map[string]any{"message_id": id, "date": time.Now().Add(-age).Unix(), "text": text,
+		"from": map[string]any{"id": from, "is_bot": false}, "chat": map[string]any{"id": -100, "type": "supergroup", "is_forum": true}}
+	if topic != 0 {
+		f.pinned["message_thread_id"], f.pinned["is_topic_message"] = topic, true
+	}
+}
+
+func (f *fakeTelegram) called(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == method {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeTelegram) replies() []string {
@@ -66,7 +98,12 @@ func (f *fakeTelegram) replies() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, m := range f.sent {
-		out = append(out, m["text"].(string))
+		if slices.ContainsFunc(f.deleted, func(d any) bool { return fmt.Sprint(d) == fmt.Sprint(m["id"]) }) {
+			continue
+		}
+		if t := m["text"].(string); !strings.HasPrefix(t, "🔁 relay") { // tickets are not replies
+			out = append(out, t)
+		}
 	}
 	return out
 }
@@ -99,7 +136,34 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_thread_id":77,"name":"pi"}}`))
 	case "getChat":
-		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}`))
+		b, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{"id": -100, "type": "supergroup", "is_forum": true, "pinned_message": f.pinned}})
+		_, _ = w.Write(b)
+	case "pinChatMessage":
+		f.pinned = f.msgs[int64(body["message_id"].(float64))]
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case "unpinChatMessage":
+		if f.pinned != nil && fmt.Sprint(f.pinned["message_id"]) == fmt.Sprint(body["message_id"]) {
+			f.pinned = nil
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case "deleteMessage":
+		f.deleted = append(f.deleted, body["message_id"])
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case "setMessageReaction":
+		r := body["reaction"].([]any)
+		e := ""
+		if len(r) > 0 {
+			e = r[0].(map[string]any)["emoji"].(string)
+		}
+		f.reacts = append(f.reacts, fmt.Sprint(body["message_id"])+":"+e)
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case "editMessageText":
+		for _, m := range f.sent {
+			if fmt.Sprint(m["id"]) == fmt.Sprint(body["message_id"]) {
+				m["text"] = body["text"]
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	case "setChatPhoto":
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	case "getMe":
@@ -128,8 +192,24 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(map[string]any{"ok": true, "result": out})
 		_, _ = w.Write(b)
 	case "sendMessage":
+		f.nextID++
+		body["id"] = f.nextID
 		f.sent = append(f.sent, body)
-		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+		if f.msgs == nil {
+			f.msgs = map[int64]map[string]any{}
+		}
+		chat, _ := strconv.ParseInt(fmt.Sprint(body["chat_id"]), 10, 64)
+		sent := map[string]any{"message_id": f.nextID, "date": time.Now().Unix(), "text": body["text"],
+			"from": map[string]any{"id": 1, "is_bot": true}, "chat": map[string]any{"id": chat, "type": "supergroup"}}
+		f.msgs[f.nextID] = sent
+		res := map[string]any{"message_id": f.nextID}
+		if rp, ok := body["reply_parameters"].(map[string]any); ok {
+			if orig := f.msgs[int64(rp["message_id"].(float64))]; orig != nil {
+				res["reply_to_message"] = orig
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "result": res})
+		_, _ = w.Write(b)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -220,8 +300,8 @@ func start(t *testing.T, spec string) (*controller, *fakeTelegram, *fakeDaemon, 
 	t.Setenv("HEARTHCTL_TELEGRAM_API_BASE", srv.URL)
 	d := &fakeDaemon{}
 	ms := runtime.NewMemoryStatus(Name, Description)
-	c := New(runtime.Deps{Status: ms, Secrets: memSecrets{DefaultTokenSecret: token}, Daemon: d}).(*controller)
-	c.host = "pi"
+	c := New(runtime.Deps{Status: ms, Secrets: memSecrets{DefaultTokenSecret: token}, Daemon: d, StateDir: t.TempDir() + "/bot"}).(*controller)
+	spec += "\nnode: pi"
 	c.lookupIP = func(context.Context) (string, string) { return "198.51.100.1", "" }
 	if err := c.Configure(decoder(spec)); err != nil {
 		t.Fatal(err)
@@ -244,7 +324,6 @@ func TestCommandsForAllowedUsersOnly(t *testing.T) {
 
 	tg.push(999, "private", "/status", 0)        // not allowed: no reply
 	tg.push(me, "private", "/status", time.Hour) // stale: never acted on
-	tg.push(me, "group", "/status@other_bot", 0) // another node's bot
 	tg.push(me, "private", "hello", 0)           // not a command
 	tg.push(me, "private", "/status", 0)
 	eventually(t, "status reply", func() bool { return len(tg.replies()) == 1 })
@@ -262,7 +341,10 @@ func TestCommandsForAllowedUsersOnly(t *testing.T) {
 	tg.push(me, "group", "/node", 0)
 	tg.push(me, "private", "/ip", 0)
 	tg.push(me, "private", "/reconcile nope", 0)
-	eventually(t, "four more replies", func() bool { return len(tg.replies()) == 5 })
+	eventually(t, "four more replies, edited", func() bool {
+		r := tg.replies()
+		return len(r) == 5 && !slices.ContainsFunc(r, func(x string) bool { return strings.Contains(x, "working…") })
+	})
 	r := tg.replies()
 	if len(d.triggered) != 1 || d.triggered[0] != "ddns" || !strings.Contains(r[1], "ddns reconciled") {
 		t.Fatalf("reconcile: %v %q", d.triggered, r[1])
@@ -276,11 +358,12 @@ func TestCommandsForAllowedUsersOnly(t *testing.T) {
 	if !strings.Contains(r[4], "Which controller?") || !strings.Contains(r[4], "/reconcile_node") {
 		t.Fatalf("unknown controller %q", r[4])
 	}
+	eventually(t, "counters", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.Handled == 5 })
 	c.mu.Lock()
-	ignored, handled := c.d.Ignored, c.d.Handled
+	ignored := c.d.Ignored
 	c.mu.Unlock()
-	if ignored != 2 || handled != 5 {
-		t.Fatalf("ignored %d handled %d", ignored, handled)
+	if ignored != 2 {
+		t.Fatalf("ignored %d", ignored)
 	}
 	// Replies quote the command and go to its chat; a group reply names the bot.
 	tg.mu.Lock()
@@ -294,7 +377,7 @@ func TestReconcileCanBeTurnedOffAndRateLimit(t *testing.T) {
 	c, tg, d, _ := start(t, "allowedUsers: [367]\nreconcile: false")
 	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
 	tg.push(me, "private", "/reconcile ddns", 0)
-	eventually(t, "reply", func() bool { return len(tg.replies()) == 1 })
+	eventually(t, "reply", func() bool { r := tg.replies(); return len(r) == 1 && !strings.Contains(r[0], "working…") })
 	if len(d.triggered) != 0 || !strings.Contains(tg.replies()[0], "turned off") {
 		t.Fatalf("reconcile ran: %v", tg.replies())
 	}
@@ -341,18 +424,23 @@ func TestConflictingListenerBacksOffAndWarns(t *testing.T) {
 
 func TestParseAndValidate(t *testing.T) {
 	for in, want := range map[string]string{
-		"/status": "status|", "/Status@Pi_Bot": "status|", "/reconcile ddns": "reconcile|ddns",
-		"/reconcile_ddns@pi_bot": "reconcile|ddns", "/check_backup": "check|backup",
+		"/status": "status||", "/Status@Pi_Bot": "status||", "/reconcile ddns": "reconcile|ddns|",
+		"/reconcile_ddns@pi_bot": "reconcile|ddns|", "/check_backup": "check|backup|",
+		"status@node2": "status||node2", "C:reboot@Node2": "reboot||node2", "status@all": "status||all",
+		"/status@node2": "status||node2", "reconcile_ddns@node2": "reconcile|ddns|node2", "check@pi ddns": "check|ddns|pi",
 	} {
-		c, a, ok := parse(in, "pi_bot")
-		if !ok || c+"|"+a != want {
-			t.Errorf("%q -> %q %q %v", in, c, a, ok)
+		a, ok := parseFleet(in, "pi_bot")
+		if got := a.cmd + "|" + a.arg + "|" + a.node; !ok || got != want {
+			t.Errorf("%q -> %q %v, want %q", in, got, ok, want)
 		}
 	}
-	if _, _, ok := parse("/status@other_bot", "pi_bot"); ok {
-		t.Error("a command for another bot was accepted")
+	for _, chat := range []string{"hello", "write to me@example.com", "status", "c:status", "lunch@noon", "status@"} {
+		if a, ok := parseFleet(chat, "pi_bot"); ok {
+			t.Errorf("%q read as a command: %+v", chat, a)
+		}
 	}
-	for _, bad := range []string{"allowedUsers: []", "allowedUsers: [-100]", "allowedUsers: [1]\ngroup: {chatID: 5}", "allowedUsers: [1]\nbotTokenSecretRef: BAD"} {
+	for _, bad := range []string{"allowedUsers: []", "allowedUsers: [-100]", "allowedUsers: [1]\ngroup: {chatID: 5}", "allowedUsers: [1]\nbotTokenSecretRef: BAD",
+		"allowedUsers: [1]\nrole: member", "allowedUsers: [1]\nrole: boss", "allowedUsers: [1]\nnode: all", "allowedUsers: [1]\nnode: Has Space"} {
 		if err := New(runtime.Deps{}).Configure(decoder(bad)); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
@@ -360,48 +448,28 @@ func TestParseAndValidate(t *testing.T) {
 }
 
 func TestForumTopics(t *testing.T) {
+	fastRelay(t)
 	c, tg, _, _ := start(t, "allowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}")
 	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
-	tg.pushTopic(me, "supergroup", "/status", 0, 9)      // another node's topic: not ours
-	tg.pushTopic(me, "supergroup", "/ip", 0, 7)          // our topic
-	tg.pushTopic(me, "supergroup", "/help", 0, 0)        // General: everyone answers
-	tg.pushTopic(me, "supergroup", "/node@pi_bot", 0, 9) // named: answered anywhere in the group
-	eventually(t, "three replies", func() bool { return len(tg.replies()) == 3 })
-	time.Sleep(100 * time.Millisecond)
+	tg.pushTopic(me, "supergroup", "/status", 0, 9) // another node's topic: passed on, not answered here
+	tg.pushTopic(me, "supergroup", "/ip", 0, 7)     // our topic
+	tg.pushTopic(me, "supergroup", "/help", 0, 0)   // General: everyone answers
+	eventually(t, "two replies", func() bool { return len(tg.replies()) >= 2 })
+	eventually(t, "both relays done", func() bool { return tg.called("unpinChatMessage") >= 2 })
 	tg.mu.Lock()
 	defer tg.mu.Unlock()
-	if len(tg.sent) != 3 {
-		t.Fatalf("%d replies", len(tg.sent))
-	}
-	for i, want := range []any{float64(7), nil, float64(9)} {
-		if got := tg.sent[i]["message_thread_id"]; got != want {
-			t.Errorf("reply %d in topic %v, want %v", i, got, want)
+	var mine []map[string]any
+	for _, m := range tg.sent {
+		if t := m["text"].(string); !strings.Contains(t, "did not answer") && !strings.HasPrefix(t, "🔁 relay") {
+			mine = append(mine, m)
 		}
 	}
-}
-
-func TestInScope(t *testing.T) {
-	g := &Group{ChatID: -100, TopicID: 7}
-	msg := func(chat int64, typ string, topic int64) *telegram.Message {
-		return &telegram.Message{Chat: telegram.Chat{ID: chat, Type: typ}, TopicID: topic, IsTopic: topic != 0}
+	if len(mine) != 2 {
+		t.Fatalf("%d replies: %v", len(mine), tg.sent)
 	}
-	for _, tc := range []struct {
-		g     *Group
-		m     *telegram.Message
-		named bool
-		want  bool
-	}{
-		{g, msg(42, "private", 0), false, true},
-		{g, msg(-200, "supergroup", 0), true, false}, // another group, even named
-		{g, msg(-100, "supergroup", 7), false, true},
-		{g, msg(-100, "supergroup", 0), false, true},
-		{g, msg(-100, "supergroup", 9), false, false},
-		{g, msg(-100, "supergroup", 9), true, true},
-		{nil, msg(-300, "group", 0), false, false}, // no group configured: none
-		{&Group{ChatID: -100}, msg(-100, "supergroup", 9), false, true},
-	} {
-		if got := inScope(tc.g, tc.m, tc.named); got != tc.want {
-			t.Errorf("inScope(%+v, chat %d topic %d, named %v) = %v", tc.g, tc.m.Chat.ID, tc.m.TopicID, tc.named, got)
+	for i, want := range []any{float64(7), nil} {
+		if got := mine[i]["message_thread_id"]; got != want {
+			t.Errorf("reply %d in topic %v, want %v", i, got, want)
 		}
 	}
 }

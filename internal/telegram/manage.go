@@ -65,6 +65,8 @@ type ChatInfo struct {
 	Title   string    `json:"title"`
 	IsForum bool      `json:"is_forum"`
 	Photo   *struct{} `json:"photo"`
+	// Pinned is the most recent pinned message (by sending date).
+	Pinned *Message `json:"pinned_message"`
 }
 
 // GetChat reads a chat.
@@ -78,6 +80,8 @@ type Rights struct {
 	Status          string `json:"status"`
 	CanManageTopics bool   `json:"can_manage_topics"`
 	CanChangeInfo   bool   `json:"can_change_info"`
+	CanPin          bool   `json:"can_pin_messages"`
+	CanDelete       bool   `json:"can_delete_messages"`
 }
 
 // MyRights reads the bot's own rights in a chat.

@@ -24,6 +24,7 @@ var menu = []telegram.Command{
 	{Command: "events", Description: "Recent events"},
 	{Command: "reconcile", Description: "Run a controller now: /reconcile ddns"},
 	{Command: "check", Description: "Dry run of a controller: /check ddns"},
+	{Command: "reboot", Description: "Reboot the node of this topic (or reboot@node)"},
 	{Command: "help", Description: "What I can do"},
 }
 
@@ -47,37 +48,6 @@ func (s session) cmd(c string) string {
 }
 
 func (s session) header() string { return "<b>" + html.EscapeString(s.host) + "</b>" }
-
-// parse splits "/reconcile@bot ddns" or "/reconcile_ddns" into command and
-// argument; ok is false when the command is addressed to another bot.
-func parse(text, botName string) (cmd, arg string, ok bool) {
-	cmd, arg, _, ok = parseAddressed(text, botName)
-	return cmd, arg, ok
-}
-
-// parseAddressed is parse, also telling whether the command names this bot
-// (/status@bot).
-func parseAddressed(text, botName string) (cmd, arg string, named, ok bool) {
-	text = strings.TrimSpace(text)
-	if !strings.HasPrefix(text, "/") {
-		return "", "", false, false
-	}
-	first, rest, _ := strings.Cut(text, " ")
-	first = strings.TrimPrefix(first, "/")
-	if c, at, found := strings.Cut(first, "@"); found {
-		if !strings.EqualFold(at, botName) {
-			return "", "", false, false
-		}
-		first, named = c, true
-	}
-	cmd, arg = strings.ToLower(first), strings.TrimSpace(rest)
-	for _, p := range []string{"reconcile_", "check_"} {
-		if a, found := strings.CutPrefix(cmd, p); found && arg == "" {
-			cmd, arg = strings.TrimSuffix(p, "_"), a
-		}
-	}
-	return cmd, arg, named, true
-}
 
 // run executes one command and returns the reply (HTML).
 func (s session) run(ctx context.Context, cmd, arg string) string {
@@ -112,7 +82,8 @@ func (s session) help() string {
 		}
 		fmt.Fprintf(&b, "%s · %s\n", s.cmd(c.Command), html.EscapeString(c.Description))
 	}
-	b.WriteString("\nIn a group, plain commands go to every node; add @" + html.EscapeString(s.botName) + " for this one.")
+	b.WriteString("\nIn the fleet group: <code>status@" + html.EscapeString(s.host) + "</code> for this node, <code>status@all</code> for every node, " +
+		"<code>c:reboot@" + html.EscapeString(s.host) + "</code> to reboot it. A plain command in a node's topic goes to that node; in General, to all.")
 	return b.String()
 }
 

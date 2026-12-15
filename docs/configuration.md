@@ -106,6 +106,7 @@ Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `dele
 
 | Key | Default | Notes |
 |---|---|---|
+| `node` | the hostname | the node name messages carry (`telegram setup` / `join` set it to the bot's `node`) |
 | `receivers[].name` | | DNS label |
 | `receivers[].telegram.chatID` | | from `hearthctl auth telegram` |
 | `receivers[].telegram.botTokenSecretRef` | `telegram-bot-token` | the secret holding the bot token |
@@ -139,9 +140,14 @@ not replay history. Delivery is at least once: a failed send is retried.
 Answers commands sent to this node's Telegram bot. Runs inside the daemon: one
 long-poll request a minute while idle.
 
-**Set it up with one command** (you rarely edit this spec by hand):
+**One bot for the whole fleet.** One node is the *leader*: it reads the bot's
+messages and answers or passes them on. The others are *members*: they never read the
+bot's messages (Telegram allows one reader per bot), only what the leader pins in the
+group. Nodes never talk to each other; the group is the only link.
 
-1. In Telegram, create a bot for this node with @BotFather (`/newbot`).
+**Set it up with one command on the leader** (you rarely edit this spec by hand):
+
+1. In Telegram, create one bot with @BotFather (`/newbot`).
 2. On the node: `hearthctl telegram setup`, and paste the token (or
    `hearthctl telegram setup --token-stdin < botfather.txt` with BotFather's whole message).
 3. Tap one of the links it prints:
@@ -154,42 +160,55 @@ Whoever taps the link (it carries a one-time code) becomes the only user the bot
 answers. The setup writes `allowedUsers`, `group`, and a Receiver named `telegram` that
 posts this node's alerts in the same place, and sets the bot's photo, description and
 `/` menu. The code works once, for 10 minutes; after 5 wrong codes it stops working; only
-its hash is stored. Run it again to move a node to another chat.
+its hash is stored. Run it again to move a node to another chat. After pairing in a group it prints a
+join code (also `hearthctl telegram join-code`).
+
+**Add the other nodes as members** with the same token and that code:
+
+```sh
+hearthctl telegram join hj1.<code> --token-stdin < token.txt     # creates the node's topic
+hearthctl telegram join hj1.<code> --token-stdin --topic 7 < token.txt   # or reuses one
+```
+
+The bot must be a group admin allowed to **pin messages** and **delete messages**
+(the leader pins what it passes on, and deletes the "pinned" notices).
 
 | Key | Default | Notes |
 |---|---|---|
+| `node` | the hostname, lowercased | this node's name in addresses (`status@<node>`); not `all` |
+| `role` | `leader` | `leader` reads the bot's messages; `member` answers what the leader pins (needs `group`) |
+| `reboot` | `true` | allow `c:reboot@<node>` |
 | `allowedUsers` | required | Telegram user ids allowed to send commands; everyone else is ignored, without a reply |
 | `botTokenSecretRef` | `telegram-bot-token` | the secret with this node's bot token |
 | `reconcile` | `true` | allow `/reconcile <controller>`; read-only commands and `/check` (a dry run) are always allowed |
 | `group.chatID` | none | the one group to answer in (negative id); private chats with allowed users always work |
-| `group.topicID` | none | this node's topic, in a group with topics: answer there and in General only |
+| `group.topicID` | none | this node's topic, in a group with topics: its alerts go there, and plain commands sent there are for this node |
 | `pairing` | none | set by `hearthctl telegram setup` while it waits (a code hash and an expiry) |
 
 The bot leaves any group or channel it is added to other than `group` (a Warning
 event, `LeftChat`, tells you), and without `group` it answers in no group at all.
 
 Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
-`/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/help`.
-It never runs anything else, and ignores messages older than 2 minutes, such as ones
-sent while the node was offline. Each user can send at most 20 commands a minute.
+`/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/reboot`,
+`/help`. It never runs anything else, and ignores messages older than 2 minutes, such
+as ones sent while the node was offline. Each user can send at most 20 commands a minute.
 
-**One bot per node.** Telegram gives a bot's messages to a single reader. Two hosts
-polling one bot cancel each other (HTTP 409), and a command would reach whichever
-won. hearthctl detects that, reports `ConflictingListener` (a Warning, so you are
-told), and backs off instead of competing. Sending is different: any number of nodes
-can send notifications through one bot.
+**Addressing.** `status@pi` goes to one node, `status@all` to every node; `c:` in
+front is optional (`c:reboot@pi`). A plain command goes to the node of the topic it
+is sent in; in General, to every node. `reboot` always needs one node: `reboot@all` and
+a plain `/reboot` in General are refused. The node that takes a command reacts 👀,
+replies (a slow command replies "working…" and edits it with the result), and reacts
+👌 when done. After a reboot it edits its reply to "back after 1m10s". If the one
+node a command is for does not take it within 20 seconds, the leader says so.
 
-**A group with topics scales best**: create one group, turn on Topics, and run
-`hearthctl telegram setup` on each node with the group link. Each node gets its own topic:
+**One reader per bot.** Two leaders polling one bot cancel each other (HTTP 409);
+hearthctl reports `ConflictingListener` (a Warning) and backs off instead of
+competing: set `role: member` on the other nodes. Sending is different: every node
+posts its own alerts and replies through the shared bot.
 
-- a node's alerts land in its own topic, and nodes never mix;
-- `/status` in a node's topic is answered by that node only;
-- `/status` in General is a roll call, answered by every node;
-- `/node@aurora_bot` works from anywhere in the group.
-
-Each bot has Telegram's group limit (about 20 messages a minute) to itself, and the
-notifier sends at most one message a minute per receiver, so a fleet of nodes stays
-well under it. Telegram allows about 20 bots per account.
+The group shares Telegram's limit of about 20 messages a minute; the notifier sends at
+most one message a minute per receiver, and members retry a 429 after the delay
+Telegram asks for.
 
 ```sh
 hearthctl auth telegram --secret telegram-bot-token   # this node's bot; lists your user id

@@ -40,6 +40,9 @@ const (
 
 // Spec is the notifier controller's desired state.
 type Spec struct {
+	// Node names this node in messages (default: the hostname); the bot's
+	// spec.node, so alerts and replies use the same name.
+	Node      string     `yaml:"node,omitempty" json:"node,omitempty"`
 	Receivers []Receiver `yaml:"receivers" json:"receivers"`
 }
 
