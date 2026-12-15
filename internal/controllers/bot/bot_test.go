@@ -428,6 +428,7 @@ func TestParseAndValidate(t *testing.T) {
 		"/reconcile_ddns@pi_bot": "reconcile|ddns|", "/check_backup": "check|backup|",
 		"status@node2": "status||node2", "C:reboot@Node2": "reboot||node2", "status@all": "status||all",
 		"/status@node2": "status||node2", "reconcile_ddns@node2": "reconcile|ddns|node2", "check@pi ddns": "check|ddns|pi",
+		"/menu": "help||", "menu@node2": "help||node2",
 	} {
 		a, ok := parseFleet(in, "pi_bot")
 		if got := a.cmd + "|" + a.arg + "|" + a.node; !ok || got != want {

@@ -190,7 +190,7 @@ event, `LeftChat`, tells you), and without `group` it answers in no group at all
 
 Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
 `/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/reboot`,
-`/help`. It never runs anything else, and ignores messages older than 2 minutes, such
+`/help` (or `/menu`). It never runs anything else, and ignores messages older than 2 minutes, such
 as ones sent while the node was offline. Each user can send at most 20 commands a minute.
 
 **Addressing.** `status@pi` goes to one node, `status@all` to every node; `c:` in
