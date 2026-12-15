@@ -193,10 +193,15 @@ Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
 `/help` (or `/menu`). It never runs anything else, and ignores messages older than 2 minutes, such
 as ones sent while the node was offline. Each user can send at most 20 commands a minute.
 
-**Addressing.** `status@pi` goes to one node, `status@all` to every node; `c:` in
-front is optional (`c:reboot@pi`). A plain command goes to the node of the topic it
-is sent in; in General, to every node. `reboot` always needs one node: `reboot@all` and
-a plain `/reboot` in General are refused. The node that takes a command reacts 👀,
+**Talking to one node**, from the easiest:
+
+- write in the node's topic: `/status`;
+- reply to any message of the node (an answer or an alert) with `/status`;
+- name it anywhere: `status@pi` (`c:` in front is optional: `c:reboot@pi`);
+- `/use pi` in General: your plain commands there go to `pi` until `/use all`.
+
+`status@all`, or a plain command in General (without `/use`), goes to every node. `reboot` always needs one node named in the text (or the node's topic):
+`reboot@all`, a plain `/reboot` in General, and a reboot by reply or `/use` are refused. The node that takes a command reacts 👀,
 replies (a slow command replies "working…" and edits it with the result), and reacts
 👌 when done. After a reboot it edits its reply to "back after 1m10s". If the one
 node a command is for does not take it within 20 seconds, the leader says so.

@@ -74,7 +74,10 @@ never trusts what the bot itself wrote: a pinned command must come from an allow
 user, and a relay ticket from another node is only a pointer. The member replies to the
 message the ticket names and checks the sender, date and text Telegram returns with
 that reply. A node that holds the token can still send messages, but it cannot make
-another node act. `reboot` can be turned off (`reboot: false`). The bot never runs
+another node act on anything the user did not send. A ticket may name the node for a
+command that names none (a reply, or `/use`); a member follows that only for such a
+command and never for `reboot`, which must name its node in the text or come from the
+node's topic. `reboot` can be turned off (`reboot: false`). The bot never runs
 `systemctl reboot` itself: it writes a request file, and a root-only path unit
 reboots only for a fresh request owned by the hearthctl user.
 

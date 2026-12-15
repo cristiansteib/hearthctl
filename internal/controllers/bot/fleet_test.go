@@ -311,3 +311,107 @@ func TestRoleChangeEndsThePoll(t *testing.T) {
 		t.Fatal("the poll goes on")
 	}
 }
+
+func TestNodeOf(t *testing.T) {
+	bot := &telegram.User{ID: 1}
+	for text, want := range map[string]string{
+		"node2\n✅ bot · member":             "node2",
+		"⚠️ node2 · node · DiskPressure":    "node2",
+		"🟢 edge-1 · hearthctl · Started":    "edge-1",
+		"🔁 relay #4 topic 0 → node2":        "",
+		"👥 Plain commands in General go to": "",
+		"":                                  "",
+	} {
+		if got := nodeOf(&telegram.Message{From: bot, Text: text}, 1); got != want {
+			t.Errorf("%q -> %q, want %q", text, got, want)
+		}
+	}
+	if nodeOf(&telegram.Message{From: &telegram.User{ID: 9}, Text: "node2\nhi"}, 1) != "" {
+		t.Error("a person's message read as a node's")
+	}
+}
+
+// A reply to a node's message, and /use, reach that node only.
+func TestLeaderTalksToOneNode(t *testing.T) {
+	fastRelay(t)
+	c, tg, _, _ := start(t, "allowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}")
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening && c.botID == 1 })
+	tickets := func() []string {
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		var out []string
+		for _, m := range tg.sent {
+			if t := m["text"].(string); strings.HasPrefix(t, "🔁 relay") {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	reply := func(text string, to map[string]any) {
+		tg.pushTopic(me, "supergroup", text, 0, 0)
+		tg.mu.Lock()
+		tg.queue[len(tg.queue)-1]["message"].(map[string]any)["reply_to_message"] = to
+		tg.mu.Unlock()
+	}
+	node2 := map[string]any{"message_id": 500, "date": time.Now().Unix(), "text": "node2\n✅ bot · member",
+		"from": map[string]any{"id": 1, "is_bot": true}, "chat": map[string]any{"id": -100, "type": "supergroup"}}
+
+	// Reply in General to node2's message: a ticket for node2, not a roll call.
+	reply("/status", node2)
+	eventually(t, "ticket", func() bool { return len(tickets()) == 1 })
+	if tk := tickets()[0]; !strings.HasSuffix(tk, "topic 0 → node2") {
+		t.Fatalf("ticket %q", tk)
+	}
+	if r := tg.replies(); len(r) != 0 {
+		t.Fatalf("the leader answered too: %v", r)
+	}
+	// Reboot by reply is refused: it must name the node.
+	reply("/reboot", node2)
+	eventually(t, "refused", func() bool {
+		r := tg.replies()
+		return len(r) > 0 && strings.Contains(r[len(r)-1], "reboot@node2")
+	})
+
+	// /use node2: plain commands in General go to node2 until /use all.
+	tg.push(me, "supergroup", "/use node2", 0)
+	eventually(t, "use", func() bool { r := tg.replies(); return strings.Contains(r[len(r)-1], "<b>node2</b> only") })
+	tg.push(me, "supergroup", "/ip", 0)
+	eventually(t, "second ticket", func() bool { return len(tickets()) >= 2 })
+	if tk := tickets()[1]; !strings.HasSuffix(tk, "→ node2") {
+		t.Fatalf("ticket %q", tk)
+	}
+	tg.push(me, "supergroup", "/use all", 0)
+	eventually(t, "use all", func() bool { r := tg.replies(); return strings.Contains(r[len(r)-1], "every node again") })
+	c.mu.Lock()
+	n := len(c.using)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Fatal("/use all kept the choice")
+	}
+}
+
+func TestImplied(t *testing.T) {
+	for _, tc := range []struct {
+		a    address
+		to   string
+		want bool
+	}{
+		{address{cmd: "status"}, "pi", true},
+		{address{cmd: "reboot"}, "pi", false},            // reboot must name its node
+		{address{cmd: "status", node: "x"}, "pi", false}, // the text names another node
+		{address{cmd: "status"}, "other", false},
+	} {
+		if got := implied(tc.a, tc.to, "pi"); got != tc.want {
+			t.Errorf("%+v → %s: %v", tc.a, tc.to, got)
+		}
+	}
+}
+
+func TestNodeOfMore(t *testing.T) {
+	bot := &telegram.User{ID: 1}
+	for text, want := range map[string]string{"pi ⏳ working…": "pi", "👀 pi…": "pi", "hello world": "", "all": "", "Unknown command.": ""} {
+		if got := nodeOf(&telegram.Message{From: bot, Text: text}, 1); got != want {
+			t.Errorf("%q -> %q, want %q", text, got, want)
+		}
+	}
+}

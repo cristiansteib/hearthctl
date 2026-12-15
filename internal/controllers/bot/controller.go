@@ -109,11 +109,13 @@ type controller struct {
 	// lookupIP finds the public IP when ddns is off (a test replaces it).
 	lookupIP func(context.Context) (string, string)
 
-	mu      sync.Mutex
-	spec    Spec
-	d       Details
-	msg     string // the Ready message for the current state
-	recent  map[int64][]time.Time
+	mu     sync.Mutex
+	spec   Spec
+	d      Details
+	msg    string // the Ready message for the current state
+	recent map[int64][]time.Time
+	// using: the node each user talks to in General (/use), on the leader.
+	using   map[int64]string
 	enqueue func(runtime.Request)
 	// pairFailures counts wrong /pair codes per code hash.
 	pairFailures map[string]int
@@ -136,7 +138,7 @@ func New(deps runtime.Deps) runtime.Controller {
 	return &controller{deps: deps, lookupIP: cloudflareTrace, taken: map[int64]time.Time{},
 		// Longer than the long poll.
 		http: &http.Client{Timeout: pollWait + 20*time.Second},
-		spec: DefaultSpec().withDefaults(), d: Details{State: StateStarting}, recent: map[int64][]time.Time{}, pairFailures: map[string]int{}}
+		spec: DefaultSpec().withDefaults(), d: Details{State: StateStarting}, recent: map[int64][]time.Time{}, using: map[int64]string{}, pairFailures: map[string]int{}}
 }
 
 func (c *controller) Name() string                  { return Name }
@@ -427,6 +429,10 @@ func (c *controller) handle(ctx context.Context, tc telegram.Client, botName str
 	if !c.trusted(spec, m, now) || !c.allow(m.From.ID, now) {
 		return
 	}
+	if private && (a.cmd == "use" || a.cmd == "close") {
+		c.say(ctx, tc, m.Chat.ID, 0, m.ID, "/use works in the fleet group; here you talk to this node only.")
+		return
+	}
 	if private {
 		if a.node != "" && a.node != spec.Node {
 			c.say(ctx, tc, m.Chat.ID, 0, m.ID, "Commands for other nodes work in the fleet group: there I pass them on.")
@@ -435,13 +441,27 @@ func (c *controller) handle(ctx context.Context, tc telegram.Client, botName str
 		c.respond(ctx, tc, botName, spec, a, m, 0)
 		return
 	}
+	if a.cmd == "use" || a.cmd == "close" {
+		c.use(ctx, tc, m, a)
+		return
+	}
+	implied := false
+	if a.node == "" {
+		if n := c.target(m); n != "" {
+			if a.cmd == "reboot" {
+				c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "🔁 reboot needs the node's name: <code>reboot@"+html.EscapeString(n)+"</code>.")
+				return
+			}
+			a.node, implied = n, true
+		}
+	}
 	if a.cmd == "reboot" && a.broadcast(m) {
 		c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "🔁 reboot is for one node at a time: reboot@&lt;node&gt;.")
 		return
 	}
 	local, relay := route(spec, a, m)
 	if relay {
-		j := relayJob{tc: tc, m: m, target: a.node, single: !a.broadcast(m)}
+		j := relayJob{tc: tc, m: m, target: a.node, single: !a.broadcast(m), implied: implied}
 		select {
 		case jobs <- j:
 		default:
