@@ -381,7 +381,7 @@ func (e *cliEnv) telegramJoin(ctx context.Context, j joinInfo, fromStdin bool, n
 		if !r.CanManageTopics {
 			return newErr(api.CodeNotReady, "give @"+me.Username+" the \"manage topics\" right, or pass --topic <id>", "the bot may not create this node's topic")
 		}
-		if topic, err = tc.CreateTopic(ctx, j.Chat, node, "🖥"); err != nil {
+		if topic, err = tc.CreateTopic(ctx, j.Chat, node); err != nil {
 			return newErr(api.CodeUnavailable, "pass --topic <id> to use an existing topic", "create the topic %q: %v", node, err)
 		}
 	}

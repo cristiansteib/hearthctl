@@ -318,6 +318,7 @@ func (c *controller) leaderLoop(ctx context.Context, jobs chan<- relayJob) {
 			c.mu.Unlock()
 			c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
 			c.backFromReboot(ctx, tc)
+			c.decorate(ctx, tc)
 		}
 		pctx, stop := context.WithCancel(ctx)
 		c.mu.Lock()
@@ -594,7 +595,7 @@ func (c *controller) settleIn(ctx context.Context, tc telegram.Client, chat tele
 	}
 	created := false
 	if topic == 0 && chat.IsForum && r.CanManageTopics {
-		if id, err := tc.CreateTopic(ctx, chat.ID, c.snapshot().Node, "🖥"); err != nil {
+		if id, err := tc.CreateTopic(ctx, chat.ID, c.snapshot().Node); err != nil {
 			c.deps.Log.Warn("bot: create topic", "err", err)
 		} else {
 			topic, created = id, true

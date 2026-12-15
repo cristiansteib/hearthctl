@@ -26,18 +26,19 @@ const token = "123:SECRET"
 // fakeTelegram serves getMe, setMyCommands, getUpdates (from a queue) and
 // records sendMessage. conflict makes getUpdates answer 409.
 type fakeTelegram struct {
-	mu       sync.Mutex
-	queue    []map[string]any
-	sent     []map[string]any
-	commands int
-	conflict bool
-	nextID   int64
-	left     []any // leaveChat chat ids
-	calls    []string
-	msgs     map[int64]map[string]any // every pushed message, by id
-	pinned   map[string]any           // the group's pinned message (getChat)
-	reacts   []string                 // "<message id>:<emoji>"
-	deleted  []any
+	mu         sync.Mutex
+	queue      []map[string]any
+	sent       []map[string]any
+	commands   int
+	conflict   bool
+	nextID     int64
+	left       []any // leaveChat chat ids
+	calls      []string
+	msgs       map[int64]map[string]any // every pushed message, by id
+	pinned     map[string]any           // the group's pinned message (getChat)
+	reacts     []string                 // "<message id>:<emoji>"
+	deleted    []any
+	topicIcons []string // "<topic>:<icon id>" from editForumTopic
 }
 
 func (f *fakeTelegram) push(from int64, chatType, text string, age time.Duration) {
@@ -127,7 +128,10 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "getChatMember":
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"status":"administrator","can_manage_topics":true,"can_change_info":true}}`))
 	case "getForumTopicIconStickers":
-		_, _ = w.Write([]byte(`{"ok":true,"result":[{"emoji":"🖥","custom_emoji_id":"5350"}]}`))
+		_, _ = w.Write([]byte(`{"ok":true,"result":[{"emoji":"🔞","custom_emoji_id":"9"},{"emoji":"💻","custom_emoji_id":"5350"}]}`))
+	case "editForumTopic":
+		f.topicIcons = append(f.topicIcons, fmt.Sprint(body["message_thread_id"])+":"+fmt.Sprint(body["icon_custom_emoji_id"]))
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	case "createForumTopic":
 		if body["name"] != "pi" || body["icon_custom_emoji_id"] != "5350" {
 			w.WriteHeader(http.StatusBadRequest)

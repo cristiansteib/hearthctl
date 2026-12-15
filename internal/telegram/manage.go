@@ -5,7 +5,9 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"math/rand/v2"
 	"mime/multipart"
+	"slices"
 	"strings"
 )
 
@@ -90,27 +92,62 @@ func (c Client) MyRights(ctx context.Context, chatID, botID int64) (Rights, erro
 	return r, c.Call(ctx, "getChatMember", map[string]any{"chat_id": chatID, "user_id": botID}, &r)
 }
 
-// CreateTopic creates a forum topic and returns its id. icon is an emoji
-// that Telegram offers as a topic icon (🖥, 💻, ...); unknown ones are
-// skipped.
-func (c Client) CreateTopic(ctx context.Context, chatID int64, name, icon string) (int64, error) {
-	body := map[string]any{"chat_id": chatID, "name": name}
-	var stickers []struct {
-		Emoji         string `json:"emoji"`
-		CustomEmojiID string `json:"custom_emoji_id"`
+// IconPool are the topic icons a node picks from (Telegram allows only
+// its own set; these suit a server).
+var IconPool = []string{"💻", "📱", "🏠", "⚡", "💡", "🔭", "🔬", "🤖", "🧠", "🧪", "🧮", "🖨", "🚂", "🛥",
+	"🏔", "🏕", "⛅", "🦄", "🐈", "🦮", "🔮", "⭐", "💎", "🎩", "☕", "🐟", "🎨", "🚗", "✈", "🎓"}
+
+// TopicIcon is an icon a forum topic may use.
+type TopicIcon struct {
+	Emoji         string `json:"emoji"`
+	CustomEmojiID string `json:"custom_emoji_id"`
+}
+
+// TopicIcons lists the icons Telegram allows for forum topics.
+func (c Client) TopicIcons(ctx context.Context) ([]TopicIcon, error) {
+	var out []TopicIcon
+	return out, c.Call(ctx, "getForumTopicIconStickers", struct{}{}, &out)
+}
+
+// RandomIcon picks an icon from IconPool that Telegram offers (emoji
+// variation selectors aside); ok is false when none is offered.
+func RandomIcon(icons []TopicIcon, pick func(n int) int) (TopicIcon, bool) {
+	var ok []TopicIcon
+	for _, ic := range icons {
+		e := strings.TrimSuffix(ic.Emoji, "\ufe0f")
+		if slices.Contains(IconPool, e) {
+			ok = append(ok, ic)
+		}
 	}
-	if icon != "" && c.Call(ctx, "getForumTopicIconStickers", struct{}{}, &stickers) == nil {
-		for _, s := range stickers {
-			if strings.HasPrefix(s.Emoji, icon) {
-				body["icon_custom_emoji_id"] = s.CustomEmojiID
-				break
-			}
+	if len(ok) == 0 {
+		return TopicIcon{}, false
+	}
+	return ok[pick(len(ok))], true
+}
+
+// CreateTopic creates a forum topic with a random icon (when Telegram
+// offers one) and returns its id.
+func (c Client) CreateTopic(ctx context.Context, chatID int64, name string) (int64, error) {
+	body := map[string]any{"chat_id": chatID, "name": name}
+	if icons, err := c.TopicIcons(ctx); err == nil {
+		if ic, ok := RandomIcon(icons, rand.IntN); ok {
+			body["icon_custom_emoji_id"] = ic.CustomEmojiID
 		}
 	}
 	var t struct {
 		ID int64 `json:"message_thread_id"`
 	}
 	return t.ID, c.Call(ctx, "createForumTopic", body, &t)
+}
+
+// SetTopicIcon changes a forum topic's icon (the bot needs "manage topics").
+func (c Client) SetTopicIcon(ctx context.Context, chatID, topicID int64, customEmojiID string) error {
+	err := c.Call(ctx, "editForumTopic", map[string]any{"chat_id": chatID, "message_thread_id": topicID,
+		"icon_custom_emoji_id": customEmojiID}, nil)
+	if err != nil && strings.Contains(err.Error(), "TOPIC_NOT_MODIFIED") {
+		return nil
+	}
+	return err
 }
 
 func itoa(n int64) string {
