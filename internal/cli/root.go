@@ -217,7 +217,7 @@ func newRoot(e *cliEnv) *cobra.Command {
 		newToggleCmd(e, true), newToggleCmd(e, false), newReconcileCmd(e), newCheckCmd(e), newLogsCmd(e), newNotifyCmd(e),
 		// host and tooling
 		newStatusCmd(e), newAuthCmd(e), newTelegramCmd(e), newConfigCmd(e), newTUICmd(e),
-		newInstallCmd(e), newUninstallCmd(e), newSelfUpdateCmd(e),
+		newInstallCmd(e), newUninstallCmd(e), newSelfUpdateCmd(e), newRebootRequestCmd(e),
 		newMCPCmd(e), newSkillCmd(e), newSchemaCmd(e, root), newVersionCmd(e), daemon,
 	)
 	return root

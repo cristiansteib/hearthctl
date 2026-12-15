@@ -1,0 +1,13 @@
+[Unit]
+Description=hearthctl reboot request watcher
+Documentation=https://github.com/cristiansteib/hearthctl
+
+[Path]
+# The unprivileged daemon drops this file when an allowed user asks the
+# Telegram bot to reboot this node; hearthctl-reboot.service (root) then
+# reboots, if the request is fresh.
+PathModified=/var/lib/hearthctl/reboot/request.jsonc
+Unit=hearthctl-reboot.service
+
+[Install]
+WantedBy=paths.target

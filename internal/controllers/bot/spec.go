@@ -1,18 +1,17 @@
-// Package bot is the chat bot controller: it answers commands sent to this
-// node's Telegram bot (/status, /node, /ip, /events, /reconcile, /check) for
-// the allowed users.
+// Package bot is the chat bot controller: it answers commands sent to the
+// fleet's Telegram bot (/status, /node, /ip, /events, /reconcile, /check,
+// reboot) for the allowed users.
 //
-// A Telegram bot has a single reader of its incoming messages: two hosts
-// polling the same bot cancel each other (HTTP 409). So every node that
-// answers commands has its own bot; put them all in one group to talk to the
-// fleet (/status there is answered by every node, /status@<bot> by one).
-//
-// In a group with topics (a forum), give each node a topic (spec.group): its
-// bot answers in its own topic and in General, and ignores the other nodes'
-// topics, so /status in a node's topic gets one reply and in General a roll
-// call. The node's alerts can go to the same topic (receiver topicID).
-// Sending (the notifier) has no such limit: any number of hosts can send
-// through one bot.
+// One bot serves the whole fleet. A Telegram bot has a single reader of its
+// incoming messages (two hosts polling the same bot cancel each other, HTTP
+// 409), so one node is the leader: it reads the messages and answers those
+// for itself. A command for another node (status@node2, c:reboot@node2, or
+// a plain command in that node's topic) is relayed through the group
+// itself: the leader pins the message, the members watch the group's pinned
+// message (getChat, which any number of hosts may call) and the one it is
+// for answers and unpins it. The nodes never talk to each other; Telegram is
+// the only go-between, and a member acts only on a message whose sender
+// (which Telegram reports, and nobody can forge) is an allowed user.
 //
 // It runs in the daemon (one long-poll request at a time, a few KiB) and only
 // runs fixed commands; it never runs a shell.
@@ -21,13 +20,20 @@ package bot
 import (
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"strings"
 	"time"
 )
 
 const (
 	Name        = "bot"
-	Description = "Answer commands from Telegram (/status, /node, /ip, /events, /reconcile) for allowed users"
+	Description = "Answer commands from Telegram (/status, /node, /ip, /events, /reconcile, reboot) for allowed users"
+
+	// RoleLeader reads the bot's messages and relays the other nodes'
+	// commands; RoleMember answers the commands relayed to it.
+	RoleLeader = "leader"
+	RoleMember = "member"
 
 	// DefaultTokenSecret is the secret `hearthctl auth telegram` stores.
 	DefaultTokenSecret = "telegram-bot-token"
@@ -35,8 +41,14 @@ const (
 
 // Spec is the bot controller's desired state.
 type Spec struct {
-	// BotTokenSecretRef names the stored secret with this node's bot token
-	// (default telegram-bot-token). One bot per node: see the package doc.
+	// Node is this node's name in the fleet: status@<node> (default: the
+	// host name). Letters, digits, '-', '_' and '.'.
+	Node string `yaml:"node,omitempty" json:"node,omitempty"`
+	// Role is leader (default: reads the bot's messages) or member (needs
+	// group; answers what the leader relays). One leader per bot.
+	Role string `yaml:"role,omitempty" json:"role,omitempty"`
+	// BotTokenSecretRef names the stored secret with the fleet's bot token
+	// (default telegram-bot-token).
 	BotTokenSecretRef string `yaml:"botTokenSecretRef,omitempty" json:"botTokenSecretRef,omitempty"`
 	// AllowedUsers are the Telegram user ids allowed to send commands
 	// (required, unless pairing). Everyone else is ignored without a reply.
@@ -44,6 +56,9 @@ type Spec struct {
 	// Reconcile allows /reconcile <controller> (default true). The read-only
 	// commands and /check (a dry run) are always allowed.
 	Reconcile *bool `yaml:"reconcile,omitempty" json:"reconcile,omitempty"`
+	// Reboot allows reboot@<node> (default true): the node restarts through
+	// a root helper (hearthctl-reboot.path) and says when it is back.
+	Reboot *bool `yaml:"reboot,omitempty" json:"reboot,omitempty"`
 	// Group is the one group the bot answers in (private chats with allowed
 	// users always work). Without it the bot answers in no group, and it
 	// leaves any group it is added to other than this one.
@@ -83,12 +98,24 @@ func (s Spec) withDefaults() Spec {
 		t := true
 		s.Reconcile = &t
 	}
+	if s.Reboot == nil {
+		t := true
+		s.Reboot = &t
+	}
+	if s.Role == "" {
+		s.Role = RoleLeader
+	}
+	if s.Node == "" {
+		h, _ := os.Hostname()
+		s.Node = strings.ToLower(h)
+	}
 	return s
 }
 
 var (
 	secretNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 	hashRe       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	nodeRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 )
 
 // Validate checks the spec without I/O.
@@ -112,6 +139,21 @@ func (s Spec) Validate() error {
 		if g.TopicID < 0 {
 			errs = append(errs, fmt.Errorf("group.topicID %d: want a topic id (positive)", g.TopicID))
 		}
+	}
+	if s.Node != "" && (!nodeRe.MatchString(s.Node) || s.Node == "all") {
+		errs = append(errs, fmt.Errorf("node %q: lowercase letters, digits, '.', '-' and '_' (and not \"all\")", s.Node))
+	}
+	switch s.Role {
+	case "", RoleLeader:
+	case RoleMember:
+		if s.Group == nil {
+			errs = append(errs, errors.New("role member: set group (the fleet group the leader relays commands through)"))
+		}
+		if s.Pairing != nil {
+			errs = append(errs, errors.New("role member: pairing is the leader's (a member reads no messages)"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("role %q: leader or member", s.Role))
 	}
 	if s.BotTokenSecretRef != "" && !secretNameRe.MatchString(s.BotTokenSecretRef) {
 		errs = append(errs, fmt.Errorf("botTokenSecretRef %q: not a secret name", s.BotTokenSecretRef))

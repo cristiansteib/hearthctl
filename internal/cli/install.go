@@ -53,6 +53,7 @@ const (
 
 	daemonUnit     = "hearthctl.service"
 	updatePathUnit = "hearthctl-update.path"
+	rebootPathUnit = "hearthctl-reboot.path"
 	recoverUnit    = "hearthctl-update-recover.service"
 )
 
@@ -319,7 +320,7 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 			steps.add(InstallAction{Step: "systemd-reload", Changed: true})
 		}
 		steps.add(InstallAction{Step: "start", Target: daemonUnit, Detail: "skipped (--no-start)"})
-		out.NextSteps = append(out.NextSteps, "sudo systemctl enable "+recoverUnit+" && sudo systemctl enable --now "+daemonUnit+" "+updatePathUnit)
+		out.NextSteps = append(out.NextSteps, "sudo systemctl enable "+recoverUnit+" && sudo systemctl enable --now "+daemonUnit+" "+updatePathUnit+" "+rebootPathUnit)
 	case !hasSystemctl:
 		return nil, newErr(api.CodeUnavailable, "install systemd, or pass --no-start to only lay down files", "systemctl not found; cannot start the service")
 	default:
@@ -332,10 +333,10 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 		if err := systemctl("", "enable", recoverUnit); err != nil {
 			return nil, err
 		}
-		if err := systemctl(journalHint, "enable", "--now", daemonUnit, updatePathUnit); err != nil {
+		if err := systemctl(journalHint, "enable", "--now", daemonUnit, updatePathUnit, rebootPathUnit); err != nil {
 			return nil, err
 		}
-		steps.add(InstallAction{Step: "enable", Target: daemonUnit + " " + updatePathUnit, Changed: !wasActive})
+		steps.add(InstallAction{Step: "enable", Target: daemonUnit + " " + updatePathUnit + " " + rebootPathUnit, Changed: !wasActive})
 		if wasActive && (binAct.Changed || unitsChanged) {
 			if err := systemctl(journalHint, "restart", daemonUnit); err != nil {
 				return nil, err
@@ -725,7 +726,7 @@ func (in *Installer) Uninstall(ctx context.Context, purge bool) (*UninstallOutpu
 		// Best effort: the units may not exist (re-run) or be inactive.
 		// Order matters: first the trigger, then any update it already
 		// started (it restarts the daemon when it finishes), then the daemon.
-		_ = in.run(ctx, "systemctl", "disable", "--now", updatePathUnit)
+		_ = in.run(ctx, "systemctl", "disable", "--now", updatePathUnit, rebootPathUnit)
 		_ = in.run(ctx, "systemctl", "stop", "hearthctl-update.service")
 		_ = in.run(ctx, "systemctl", "disable", "--now", daemonUnit, recoverUnit)
 		steps.add(InstallAction{Step: "stop", Target: daemonUnit + " " + updatePathUnit})
@@ -1092,6 +1093,10 @@ func (in *Installer) RefreshUnits(ctx context.Context) (*InstallOutput, error) {
 		return nil, newErr(api.CodeInternal, "", "%v", err)
 	}
 	steps.add(InstallAction{Step: "systemd-reload", Changed: true})
+	// Triggers a new version brings (enable is a no-op for enabled ones).
+	if err := in.run(ctx, "systemctl", "enable", "--now", updatePathUnit, rebootPathUnit); err != nil {
+		return nil, newErr(api.CodeInternal, "", "%v", err)
+	}
 	if err := in.run(ctx, "systemctl", "try-restart", daemonUnit); err != nil {
 		return nil, newErr(api.CodeInternal, "check `journalctl -u hearthctl`", "%v", err)
 	}

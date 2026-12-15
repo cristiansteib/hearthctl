@@ -69,6 +69,15 @@ is replayed. Its commands are fixed. The only one that changes anything is
 can send at most 20 commands a minute. It runs in the daemon, with the daemon's view
 of the host (the same as `hearthctl status`), and can read only its own bot token.
 
+All nodes share one bot token, so any node can post as the bot. A member therefore
+never trusts what the bot itself wrote: a pinned command must come from an allowed
+user, and a relay ticket from another node is only a pointer. The member replies to the
+message the ticket names and checks the sender, date and text Telegram returns with
+that reply. A node that holds the token can still send messages, but it cannot make
+another node act. `reboot` can be turned off (`reboot: false`). The bot never runs
+`systemctl reboot` itself: it writes a request file, and a root-only path unit
+reboots only for a fresh request owned by the hearthctl user.
+
 ### Who can read secrets
 
 - Secrets are encrypted with a data key (AES-GCM). The data key is sealed with

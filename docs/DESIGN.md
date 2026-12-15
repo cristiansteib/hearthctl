@@ -258,13 +258,33 @@ once and records a `NotIsolated` Warning when it fails.
 ## bot controller
 
 In the daemon (`Deps.Daemon`, the `DaemonAPI` subset of the manager: statuses,
-events, trigger, check). Its Source long-polls `getUpdates` (50s) with the node's own
-bot token, registers the `/` menu (`setMyCommands`), and answers fixed commands from
-`allowedUsers` only, for messages under 2 minutes old, at most 20 a minute per user.
-One reader per bot: a 409 sets `ConflictingListener` (Warning event) and backs off
-10 minutes instead of competing; one bot per node, all in a group for the fleet. The
-Reconcile publishes the listener's state; a dry run only verifies the token (reading
-messages would consume them).
+events, trigger, check). One bot serves the fleet; nodes never talk to each other.
+
+- **Leader** (`role: leader`): long-polls `getUpdates` (50s), registers the `/` menu,
+  parses `cmd[@node|@all]` (`c:` optional; `fleet.go` `parseFleet`) and routes it:
+  for itself, run it; for others, relay it. A 409 sets `ConflictingListener` and backs
+  off 10 minutes.
+- **Relay**: `getChat` shows only General's pinned message, so a command sent in
+  General is pinned as is; one sent in a topic gets a ticket in General
+  (`🔁 relay #<id> topic <t> → <node|topic|all>`) that is pinned instead. Pins are
+  silent; the leader deletes the bot's own "pinned" service notices. For one node, it
+  waits up to 20s for the node to unpin (its ack), then says the node did not answer;
+  for all, it keeps the pin 12s. Then it unpins and deletes the ticket.
+- **Member** (`role: member`): polls `getChat` every 3s. A pinned command is checked
+  like the leader's (sender in `allowedUsers`, under 2 minutes old, rate limit, each
+  message id once). A ticket is only a pointer that any token holder could write, so
+  the member replies to the message it names ("👀 <node>…") and checks
+  `reply_to_message` from Telegram's answer (real sender, date, text) instead; when
+  that fails it deletes its reply.
+- **Reply**: react 👀, answer (slow commands edit a "working…" reply), react 👌.
+  `reboot` writes `<state>/reboot/request.jsonc`; the root-only
+  `hearthctl-reboot.path` runs `hearthctl reboot-request`, which accepts a fresh
+  request (under 2 minutes, owned by the hearthctl user) and runs `systemctl reboot`.
+  The bot keeps `reboot-pending.jsonc` and, after the boot, edits its reply with the
+  time it took.
+
+The Reconcile publishes the listener's state; a dry run only verifies the token
+(reading messages would consume them).
 
 ## backup controller
 
@@ -688,7 +708,7 @@ Commands that need root: `install`, `uninstall`, `self-update` (without `--check
 3. Copy the running executable to `/usr/local/bin/hearthctl` (atomic; skip if same path / identical sha256).
 4. Create dirs with the ownership/modes above (symlink-safe; a new dir is made 0700 and then chmodded); hand credential files to hearthctl 0600; write the default config if none (exclusive temp + rename), else fix its owner/mode through the descriptor.
 5. Data key (step `data-key`): keep an existing one, else create and seal it, or fall back to the key file ([Storage](#storage)).
-6. Write the systemd units (embedded in the binary from `deploy/systemd/` via a tiny `deploy` package with `//go:embed`) and the data-key drop-in, `systemctl daemon-reload`, `enable hearthctl-update-recover.service`, `enable --now hearthctl.service hearthctl-update.path` unless `--no-start` (restart a running daemon when the binary, a unit or the drop-in changed).
+6. Write the systemd units (embedded in the binary from `deploy/systemd/` via a tiny `deploy` package with `//go:embed`) and the data-key drop-in, `systemctl daemon-reload`, `enable hearthctl-update-recover.service`, `enable --now hearthctl.service hearthctl-update.path hearthctl-reboot.path` unless `--no-start` (restart a running daemon when the binary, a unit or the drop-in changed).
 7. Print (or JSON) what changed + next steps.
 `hearthctl uninstall [--purge]` reverses it (removes the units and the data-key drop-in; keeps /etc/hearthctl — with the data key —, /var/lib/hearthctl — with the encrypted secrets — and /var/lib/hearthctl-update unless --purge, which removes them symlink-safely plus the update lock; never removes the user's other data; removes the system user only with --purge).
 

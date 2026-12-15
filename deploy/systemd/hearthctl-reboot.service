@@ -1,0 +1,28 @@
+[Unit]
+Description=hearthctl reboot (asked for from Telegram)
+Documentation=https://github.com/cristiansteib/hearthctl
+
+[Service]
+# Runs as root on demand (started by hearthctl-reboot.path). It reads and
+# deletes the request and runs `systemctl reboot` when it is fresh: nothing
+# else.
+Type=oneshot
+ExecStart=/usr/local/bin/hearthctl reboot-request
+TimeoutStartSec=2min
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hearthctl/reboot
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native

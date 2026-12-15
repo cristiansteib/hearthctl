@@ -218,7 +218,7 @@ func TestInstallFresh(t *testing.T) {
 	if f.ran("usermod -aG hearthctl alice") != 1 {
 		t.Fatalf("cmds: %v", f.cmds)
 	}
-	if !slices.Contains(f.cmds, "systemctl daemon-reload") || !slices.Contains(f.cmds, "systemctl enable --now hearthctl.service hearthctl-update.path") ||
+	if !slices.Contains(f.cmds, "systemctl daemon-reload") || !slices.Contains(f.cmds, "systemctl enable --now hearthctl.service hearthctl-update.path hearthctl-reboot.path") ||
 		!slices.Contains(f.cmds, "systemctl enable hearthctl-update-recover.service") {
 		t.Fatalf("cmds: %v", f.cmds)
 	}
@@ -283,7 +283,7 @@ func TestInstallFresh(t *testing.T) {
 		t.Fatalf("config lacks selfupdate defaults:\n%s", cfg)
 	}
 	names, _ := unitNames()
-	if len(names) != 4 {
+	if len(names) != 6 {
 		t.Fatalf("units: %v", names)
 	}
 	for _, n := range names {

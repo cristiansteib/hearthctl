@@ -54,7 +54,8 @@ func TestProcessIsolation(t *testing.T) {
 			p := e.status(t).Process
 			return p != nil && p.MemoryBytes > 0 && p.MemoryPeakBytes >= p.MemoryBytes
 		})
-		if h := e.m.Health(); h.Process == nil || h.Process.PID != os.Getpid() {
+		eventually(t, "daemon sampled", func() bool { return e.m.Health().Process != nil })
+		if h := e.m.Health(); h.Process.PID != os.Getpid() {
 			t.Fatalf("daemon process %+v", h.Process)
 		}
 	}

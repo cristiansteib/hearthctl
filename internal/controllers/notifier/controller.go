@@ -128,6 +128,16 @@ func (c *controller) Configure(decode func(any) error) error {
 	return nil
 }
 
+// node is the name messages carry: spec.node, else the hostname.
+func (c *controller) node() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.spec.Node != "" {
+		return c.spec.Node
+	}
+	return c.host
+}
+
 func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.Result, error) {
 	c.mu.Lock()
 	spec := c.spec
@@ -385,7 +395,7 @@ func (c *controller) send(ctx context.Context, r Receiver, evs []runtime.Event) 
 		}
 		tc := telegram.Client{Token: tok, HTTP: c.http}
 		// Always one message: a backlog becomes a digest.
-		return tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.host, evs), r.Telegram.TopicID, 0)
+		return tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.node(), evs), r.Telegram.TopicID, 0)
 	case r.Webhook != nil:
 		u := r.Webhook.URL
 		if r.Webhook.URLSecretRef != "" {
@@ -397,7 +407,7 @@ func (c *controller) send(ctx context.Context, r Receiver, evs []runtime.Event) 
 				return fmt.Errorf("webhook URL in secret %s: %w", r.Webhook.URLSecretRef, err)
 			}
 		}
-		return postWebhook(ctx, c.http, u, c.host, evs)
+		return postWebhook(ctx, c.http, u, c.node(), evs)
 	}
 	return nil
 }

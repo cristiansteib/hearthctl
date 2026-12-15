@@ -413,3 +413,17 @@ func TestTelegramTextFitsAndFolds(t *testing.T) {
 		t.Fatalf("notification: %d bytes", len(s))
 	}
 }
+
+func TestNodeNamesMessages(t *testing.T) {
+	c := New(runtime.Deps{}).(*controller)
+	c.host = "ip-192-0-2-1"
+	if c.node() != "ip-192-0-2-1" {
+		t.Fatal(c.node())
+	}
+	if err := c.Configure(decoder("node: edge\nreceivers: []")); err != nil {
+		t.Fatal(err)
+	}
+	if c.node() != "edge" {
+		t.Fatal(c.node())
+	}
+}

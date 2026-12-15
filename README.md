@@ -105,11 +105,12 @@ can talk to you too, without the token: `some-job || hearthctl notify --warning 
 Repeats are held back and bursts become one message, so a flapping disk or a chatty
 script never floods your phone.
 
-And you can talk back. Create a bot for the node with @BotFather, run
-`hearthctl telegram setup`, paste the token and tap the link it prints: the node gets
-its own topic in your fleet group (or your private chat), posts its alerts there, and
-answers `/status`, `/node`, `/ip` or `/reconcile ddns`, for you only. `/status` in
-General is a roll call of the whole fleet.
+And you can talk back. Create one bot with @BotFather, run `hearthctl telegram setup`
+on one node, paste the token and tap the link it prints; then `hearthctl telegram join`
+on the others. Each node gets its own topic in your fleet group, posts its alerts there,
+and answers `/status`, `/node`, `/ip` or `/reconcile ddns`, for you only. Address a
+node from anywhere with `status@pi`, every node with `status@all`, or reboot one
+with `c:reboot@pi`.
 
 ## Works with your AI agents
 
