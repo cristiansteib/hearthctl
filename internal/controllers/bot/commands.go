@@ -51,17 +51,24 @@ func (s session) header() string { return "<b>" + html.EscapeString(s.host) + "<
 // parse splits "/reconcile@bot ddns" or "/reconcile_ddns" into command and
 // argument; ok is false when the command is addressed to another bot.
 func parse(text, botName string) (cmd, arg string, ok bool) {
+	cmd, arg, _, ok = parseAddressed(text, botName)
+	return cmd, arg, ok
+}
+
+// parseAddressed is parse, also telling whether the command names this bot
+// (/status@bot).
+func parseAddressed(text, botName string) (cmd, arg string, named, ok bool) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "/") {
-		return "", "", false
+		return "", "", false, false
 	}
 	first, rest, _ := strings.Cut(text, " ")
 	first = strings.TrimPrefix(first, "/")
 	if c, at, found := strings.Cut(first, "@"); found {
 		if !strings.EqualFold(at, botName) {
-			return "", "", false
+			return "", "", false, false
 		}
-		first = c
+		first, named = c, true
 	}
 	cmd, arg = strings.ToLower(first), strings.TrimSpace(rest)
 	for _, p := range []string{"reconcile_", "check_"} {
@@ -69,7 +76,7 @@ func parse(text, botName string) (cmd, arg string, ok bool) {
 			cmd, arg = strings.TrimSuffix(p, "_"), a
 		}
 	}
-	return cmd, arg, true
+	return cmd, arg, named, true
 }
 
 // run executes one command and returns the reply (HTML).

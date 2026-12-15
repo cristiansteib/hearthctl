@@ -6,6 +6,11 @@
 // polling the same bot cancel each other (HTTP 409). So every node that
 // answers commands has its own bot; put them all in one group to talk to the
 // fleet (/status there is answered by every node, /status@<bot> by one).
+//
+// In a group with topics (a forum), give each node a topic (spec.group): its
+// bot answers in its own topic and in General, and ignores the other nodes'
+// topics, so /status in a node's topic gets one reply and in General a roll
+// call. The node's alerts can go to the same topic (receiver topicID).
 // Sending (the notifier) has no such limit: any number of hosts can send
 // through one bot.
 //
@@ -38,6 +43,18 @@ type Spec struct {
 	// Reconcile allows /reconcile <controller> (default true). The read-only
 	// commands and /check (a dry run) are always allowed.
 	Reconcile *bool `yaml:"reconcile,omitempty" json:"reconcile,omitempty"`
+	// Group, when set, is the one group the bot answers in (private chats
+	// with allowed users always work).
+	Group *Group `yaml:"group,omitempty" json:"group,omitempty"`
+}
+
+// Group is the fleet group.
+type Group struct {
+	// ChatID is the group's id (negative, -100...).
+	ChatID int64 `yaml:"chatID" json:"chatID"`
+	// TopicID is this node's topic in a group with topics: the bot answers
+	// there and in General, not in other topics (unless named: /status@bot).
+	TopicID int64 `yaml:"topicID,omitempty" json:"topicID,omitempty"`
 }
 
 // DefaultSpec returns the spec used when fields are omitted.
@@ -65,6 +82,14 @@ func (s Spec) Validate() error {
 	for _, u := range s.AllowedUsers {
 		if u <= 0 {
 			errs = append(errs, fmt.Errorf("allowedUsers: %d is not a user id (groups are negative; list people)", u))
+		}
+	}
+	if g := s.Group; g != nil {
+		if g.ChatID >= 0 {
+			errs = append(errs, fmt.Errorf("group.chatID %d: a group id is negative (-100...)", g.ChatID))
+		}
+		if g.TopicID < 0 {
+			errs = append(errs, fmt.Errorf("group.topicID %d: want a topic id (positive)", g.TopicID))
 		}
 	}
 	if s.BotTokenSecretRef != "" && !secretNameRe.MatchString(s.BotTokenSecretRef) {

@@ -147,9 +147,14 @@ func (c Client) GetMe(ctx context.Context) (Bot, error) {
 }
 
 // SendMessage sends HTML text; replyTo, when not 0, makes it a reply.
-func (c Client) SendMessage(ctx context.Context, chatID, text string, replyTo int64) error {
+//
+// topicID, when not 0, is the forum topic (message_thread_id) to write in.
+func (c Client) SendMessage(ctx context.Context, chatID, text string, topicID, replyTo int64) error {
 	body := map[string]any{"chat_id": chatID, "text": text, "parse_mode": "HTML",
 		"link_preview_options": map[string]bool{"is_disabled": true}}
+	if topicID != 0 {
+		body["message_thread_id"] = topicID
+	}
 	if replyTo != 0 {
 		body["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
 	}
@@ -191,6 +196,10 @@ type Message struct {
 	Chat Chat   `json:"chat"`
 	Date int64  `json:"date"`
 	Text string `json:"text"`
+	// TopicID is the forum topic (message_thread_id) when IsTopic; a message
+	// in a forum's General topic has none.
+	TopicID int64 `json:"message_thread_id,omitempty"`
+	IsTopic bool  `json:"is_topic_message,omitempty"`
 }
 
 // Update is one incoming update (only messages are asked for).

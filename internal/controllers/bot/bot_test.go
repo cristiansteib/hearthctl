@@ -14,6 +14,7 @@ import (
 
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
+	"github.com/cristiansteib/hearthctl/internal/telegram"
 )
 
 const token = "123:SECRET"
@@ -30,6 +31,11 @@ type fakeTelegram struct {
 }
 
 func (f *fakeTelegram) push(from int64, chatType, text string, age time.Duration) {
+	f.pushTopic(from, chatType, text, age, 0)
+}
+
+// pushTopic is push in a forum topic (0: General, or not a forum).
+func (f *fakeTelegram) pushTopic(from int64, chatType, text string, age time.Duration, topic int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextID++
@@ -37,10 +43,14 @@ func (f *fakeTelegram) push(from int64, chatType, text string, age time.Duration
 	if chatType != "private" {
 		chat["id"] = -100
 	}
-	f.queue = append(f.queue, map[string]any{"update_id": f.nextID, "message": map[string]any{
+	msg := map[string]any{
 		"message_id": f.nextID, "date": time.Now().Add(-age).Unix(), "text": text,
 		"from": map[string]any{"id": from, "is_bot": false}, "chat": chat,
-	}})
+	}
+	if topic != 0 {
+		msg["message_thread_id"], msg["is_topic_message"] = topic, true
+	}
+	f.queue = append(f.queue, map[string]any{"update_id": f.nextID, "message": msg})
 }
 
 func (f *fakeTelegram) replies() []string {
@@ -315,9 +325,56 @@ func TestParseAndValidate(t *testing.T) {
 	if _, _, ok := parse("/status@other_bot", "pi_bot"); ok {
 		t.Error("a command for another bot was accepted")
 	}
-	for _, bad := range []string{"allowedUsers: []", "allowedUsers: [-100]", "allowedUsers: [1]\nbotTokenSecretRef: BAD"} {
+	for _, bad := range []string{"allowedUsers: []", "allowedUsers: [-100]", "allowedUsers: [1]\ngroup: {chatID: 5}", "allowedUsers: [1]\nbotTokenSecretRef: BAD"} {
 		if err := New(runtime.Deps{}).Configure(decoder(bad)); err == nil {
 			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestForumTopics(t *testing.T) {
+	c, tg, _, _ := start(t, "allowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}")
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
+	tg.pushTopic(me, "supergroup", "/status", 0, 9)      // another node's topic: not ours
+	tg.pushTopic(me, "supergroup", "/ip", 0, 7)          // our topic
+	tg.pushTopic(me, "supergroup", "/help", 0, 0)        // General: everyone answers
+	tg.pushTopic(me, "supergroup", "/node@pi_bot", 0, 9) // named: answered anywhere in the group
+	eventually(t, "three replies", func() bool { return len(tg.replies()) == 3 })
+	time.Sleep(100 * time.Millisecond)
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+	if len(tg.sent) != 3 {
+		t.Fatalf("%d replies", len(tg.sent))
+	}
+	for i, want := range []any{float64(7), nil, float64(9)} {
+		if got := tg.sent[i]["message_thread_id"]; got != want {
+			t.Errorf("reply %d in topic %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestInScope(t *testing.T) {
+	g := &Group{ChatID: -100, TopicID: 7}
+	msg := func(chat int64, typ string, topic int64) *telegram.Message {
+		return &telegram.Message{Chat: telegram.Chat{ID: chat, Type: typ}, TopicID: topic, IsTopic: topic != 0}
+	}
+	for _, tc := range []struct {
+		g     *Group
+		m     *telegram.Message
+		named bool
+		want  bool
+	}{
+		{g, msg(42, "private", 0), false, true},
+		{g, msg(-200, "supergroup", 0), true, false}, // another group, even named
+		{g, msg(-100, "supergroup", 7), false, true},
+		{g, msg(-100, "supergroup", 0), false, true},
+		{g, msg(-100, "supergroup", 9), false, false},
+		{g, msg(-100, "supergroup", 9), true, true},
+		{nil, msg(-300, "group", 0), false, true},
+		{&Group{ChatID: -100}, msg(-100, "supergroup", 9), false, true},
+	} {
+		if got := inScope(tc.g, tc.m, tc.named); got != tc.want {
+			t.Errorf("inScope(%+v, chat %d topic %d, named %v) = %v", tc.g, tc.m.Chat.ID, tc.m.TopicID, tc.named, got)
 		}
 	}
 }
