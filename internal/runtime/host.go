@@ -17,6 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/cristiansteib/hearthctl/internal/procstat"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
 )
 
@@ -36,6 +37,7 @@ func ServeHost(ctx context.Context, o HostOptions) error {
 	defer cancel()
 	h := &host{ctx: ctx, enc: json.NewEncoder(o.Out), logW: o.Log, inflight: map[uint64]context.CancelFunc{}, asks: map[uint64]chan wireMsg{}}
 	h.level.Set(slog.LevelInfo)
+	go h.reportMemory(ctx)
 	sc := bufio.NewScanner(o.In)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -325,4 +327,25 @@ func (s hostStatus) SetDetails(v any) {
 
 func (s hostStatus) Event(kind EventKind, reason, message string) {
 	s.h.send(wireMsg{Op: opEvent, Kind: kind, Reason: reason, Message: message})
+}
+
+// memoryReportInterval: how often a controller process reports its PSS.
+var memoryReportInterval = 10 * time.Second
+
+// reportMemory sends the process's own PSS to the daemon, which cannot
+// read it (the process is not dumpable). Reading /proc/self is always
+// allowed.
+func (h *host) reportMemory(ctx context.Context) {
+	t := time.NewTicker(memoryReportInterval)
+	defer t.Stop()
+	for {
+		if s, err := procstat.Read("/proc", os.Getpid()); err == nil && s.PSS > 0 {
+			h.send(wireMsg{Op: opMemory, PSS: s.PSS})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

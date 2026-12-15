@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -53,11 +54,16 @@ type ManagerOptions struct {
 	Log     *slog.Logger
 	DryRun  bool // --dry-run on daemon: forces all controllers
 	Version string
+	// StartupWarning, if set, is recorded as a Warning event at start
+	// (e.g. controller isolation unavailable).
+	StartupWarning string
 	// LogLevel, if set, is updated from daemon.logLevel on every (re)load.
 	LogLevel *slog.LevelVar
 	// Spawn, if set, runs every controller in its own process started by it
 	// (see remote.go). Nil runs controllers in-process (tests, `check`).
 	Spawn SpawnFunc
+	// StartProcess, if set, starts a spawned process (default cmd.Start).
+	StartProcess func(*exec.Cmd) error
 }
 
 // HealthInfo is the API-agnostic daemon health; api.Server maps it to api.Health.
@@ -215,6 +221,10 @@ func (m *Manager) Run(ctx context.Context) error {
 	if !m.opts.DryRun {
 		m.book.events.add(Event{Time: time.Now(), Controller: NotifySource, Kind: EventNormal,
 			Reason: ReasonStarted, Message: startedMessage(m.opts.Version, lastAlive, time.Now())})
+		if m.opts.StartupWarning != "" {
+			m.book.events.add(Event{Time: time.Now(), Controller: NotifySource, Kind: EventWarning,
+				Reason: ReasonNotIsolated, Message: m.opts.StartupWarning})
+		}
 	}
 	for name, r := range m.regs {
 		m.book.core(name, r.Description)
@@ -430,6 +440,7 @@ func (m *Manager) instantiate(log *slog.Logger, reg Registration, cc config.Cont
 	err := safeCall(log, "factory", func() error {
 		if m.opts.Spawn != nil && reg.Process != ProcessInDaemon {
 			rc := newRemoteController(reg, deps, m.opts.Spawn, m.logLevel)
+			rc.startProcess = m.opts.StartProcess
 			rc.grace = m.tun.processGrace
 			if reg.Process == ProcessOnDemand {
 				rc.idle = cmp.Or(reg.IdleExit, defaultIdleExit)

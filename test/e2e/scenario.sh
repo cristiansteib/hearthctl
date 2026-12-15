@@ -246,6 +246,22 @@ sleep 3
 [ "$(tg_replies)" = "$n" ] && ok "  a user not allowed gets no reply" || fail "answered a stranger"
 [ "$(hearthctl get ctl bot -o jsonpath='{.status.details.ignored}')" -ge 1 ] && ok "  ...and is counted as ignored" || fail "ignored count"
 pgrep -f 'controller-host bot' >/dev/null && fail "bot has a process" || ok "  bot runs inside the daemon (no process)"
+# Controller isolation: every controller process covers the data key and the secrets.
+cpid=$(pgrep -f 'controller-host ddns' | head -1)
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && ! command -v apparmor_parser >/dev/null; then
+  # This test host's kernel restricts user namespaces and the container has no AppArmor tools:
+  # the daemon must say so (a Warning, sent to receivers) and run controllers anyway.
+  hearthctl get events -o json | grep -q '"NotIsolated"' && ok "isolation unavailable on this test host: NotIsolated warning recorded" || fail "no NotIsolated warning"
+  hearthctl get events -o json | grep -q 'sudo hearthctl install' && ok "  ...with the fix in the message" || fail "NotIsolated without a hint"
+else
+  grep -q '/var/lib/hearthctl/credentials .* - tmpfs hearthctl-hidden' /proc/$cpid/mountinfo \
+    && ok "controller process: secrets directory covered by an empty mount" || fail "no hiding mount: $(journalctl -u hearthctl --no-pager | grep -iE "isolat|sandbox" | tail -3)"
+  [ "$(grep -c hearthctl-hidden /proc/$cpid/mountinfo)" -ge 2 ] && ok "  ...and the data key directory too" || fail "data key dir not hidden: $(grep hearthctl-hidden /proc/$cpid/mountinfo)"
+  [ "$(awk '/^CapEff/{print $2}' /proc/$cpid/status)" = 0000000000000000 ] && [ "$(awk '/^CapBnd/{print $2}' /proc/$cpid/status)" = 0000000000000000 ] && ok "  ...with no capabilities at all" || fail "caps: $(grep ^Cap /proc/$cpid/status)"
+  [ "$(readlink /proc/$cpid/ns/user)" != "$(readlink /proc/$(pgrep -x -u hearthctl hearthctl | head -1)/ns/user)" ] && ok "  ...in its own user namespace" || fail "same user namespace as the daemon"
+  hearthctl get events -o json | grep -q '"NotIsolated"' && fail "NotIsolated warning recorded" || ok "  ...and no NotIsolated warning"
+fi
+wait_for 30 "controller memory still reported (its own PSS)" bash -c "[ \"\$(hearthctl get ctl ddns -o jsonpath='{.status.process.memoryBytes}')\" -gt 0 ]"
 as_alice "hearthctl disable bot" >/dev/null
 
 chown hearthctl:hearthctl /var/backups/hearthctl

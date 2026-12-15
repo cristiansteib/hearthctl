@@ -122,12 +122,15 @@ type Tracker struct {
 	Proc string // default /proc
 	Now  func() time.Time
 
-	mu       sync.Mutex
-	st       Stats
-	attached bool
-	last     Sample
-	lastAt   time.Time
-	base     float64 // CPU seconds of earlier processes
+	mu sync.Mutex
+	// reportedPID, reportedPSS: the last PSS a process reported itself.
+	reportedPID int
+	reportedPSS uint64
+	st          Stats
+	attached    bool
+	last        Sample
+	lastAt      time.Time
+	base        float64 // CPU seconds of earlier processes
 }
 
 func (t *Tracker) proc() string {
@@ -184,6 +187,9 @@ func (t *Tracker) Sample() error {
 	if err != nil || !t.attached || t.st.PID != pid {
 		return err
 	}
+	if s.PSS == 0 && t.reportedPID == pid {
+		s.PSS = t.reportedPSS // the process's own report (its smaps are not readable)
+	}
 	if !t.lastAt.IsZero() && s.CPUTicks >= t.last.CPUTicks {
 		if dt := now.Sub(t.lastAt).Seconds(); dt > 0 {
 			t.st.CPUPercent = float64(s.CPUTicks-t.last.CPUTicks) / clockTicks / dt * 100
@@ -201,6 +207,14 @@ func (t *Tracker) Sample() error {
 	t.st.MemoryPeakBytes = max(t.st.MemoryPeakBytes, peak)
 	t.last, t.lastAt = s, now
 	return nil
+}
+
+// ReportPSS records the PSS a process reported about itself, used when its
+// smaps_rollup cannot be read (a process that is not dumpable).
+func (t *Tracker) ReportPSS(pid int, pss uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reportedPID, t.reportedPSS = pid, pss
 }
 
 // Stats returns a copy of the current figures, or false before any process

@@ -288,6 +288,15 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 	steps.add(a)
 	unitsChanged = unitsChanged || a.Changed
 
+	// 7. AppArmor: where unprivileged user namespaces are restricted (Ubuntu
+	//    23.10 and later), allow them for hearthctl only, for controller
+	//    isolation.
+	if a, ok, err := in.ensureAppArmor(ctx); err != nil {
+		return nil, err
+	} else if ok {
+		steps.add(a)
+	}
+
 	const journalHint = "check `journalctl -u hearthctl`"
 	systemctl := func(hint string, args ...string) error {
 		if err := in.run(ctx, "systemctl", args...); err != nil {
@@ -726,6 +735,14 @@ func (in *Installer) Uninstall(ctx context.Context, purge bool) (*UninstallOutpu
 		steps.add(InstallAction{Step: "unit", Target: target, Changed: ch})
 	}
 	_ = os.Remove(in.p(filepath.Dir(dataKeyDropIn))) // only if empty: an admin's own drop-ins stay
+	if ch, err := removeIfExists(in.p(appArmorProfile)); err != nil {
+		return nil, err
+	} else if ch {
+		if in.Has("apparmor_parser") {
+			_ = in.run(ctx, "apparmor_parser", "-R", appArmorProfileName)
+		}
+		steps.add(InstallAction{Step: "apparmor", Target: appArmorProfile, Changed: true})
+	}
 	if removed && in.Has("systemctl") {
 		if err := in.run(ctx, "systemctl", "daemon-reload"); err != nil {
 			return nil, newErr(api.CodeInternal, "", "%v", err)
@@ -952,4 +969,52 @@ func (in *Installer) ensureAgentSkill(ctx context.Context, adm string) InstallAc
 	}
 	act.Detail = strings.TrimSpace(string(out))
 	return act
+}
+
+const (
+	appArmorProfileName = "hearthctl"
+	appArmorProfile     = "/etc/apparmor.d/hearthctl"
+	// appArmorUserns exists on kernels whose AppArmor can restrict
+	// unprivileged user namespaces.
+	appArmorUserns = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+)
+
+// appArmorProfileText lets hearthctl create user namespaces (one per
+// controller process, to isolate it from the data key) and confines nothing
+// else: the profile is unconfined, like the ones Ubuntu ships for browsers.
+var appArmorProfileText = []byte(`# Installed by hearthctl install. Lets hearthctl give each controller
+# process its own user namespace (isolation from the data key), where
+# unprivileged user namespaces are otherwise restricted.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ` + appArmorProfileName + ` ` + installBinPath + ` flags=(unconfined) {
+  userns,
+
+  include if exists <local/` + appArmorProfileName + `>
+}
+`)
+
+// ensureAppArmor installs and loads the profile when the host restricts
+// unprivileged user namespaces with AppArmor; ok is false when not needed.
+func (in *Installer) ensureAppArmor(ctx context.Context) (InstallAction, bool, error) {
+	act := InstallAction{Step: "apparmor", Target: appArmorProfile}
+	if _, err := os.Stat(appArmorUserns); err != nil {
+		return act, false, nil
+	}
+	if fi, err := os.Stat(in.p("/etc/apparmor.d")); err != nil || !fi.IsDir() || !in.Has("apparmor_parser") {
+		act.Detail = "AppArmor restricts user namespaces but apparmor_parser or /etc/apparmor.d is missing: controllers run without isolation"
+		return act, true, nil
+	}
+	dst := in.p(appArmorProfile)
+	if have, err := os.ReadFile(dst); err != nil || !bytes.Equal(have, appArmorProfileText) {
+		if err := in.writeRoot(dst, appArmorProfileText, 0o644); err != nil {
+			return act, true, err
+		}
+		act.Changed = true
+	}
+	if err := in.run(ctx, "apparmor_parser", "-r", "-W", dst); err != nil {
+		return act, true, newErr(api.CodeInternal, "check `apparmor_parser -r "+appArmorProfile+"`", "load the AppArmor profile: %v", err)
+	}
+	return act, true, nil
 }
