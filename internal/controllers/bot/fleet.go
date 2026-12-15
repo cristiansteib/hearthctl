@@ -7,6 +7,7 @@ import (
 	"html"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -301,6 +302,7 @@ func (c *controller) memberLoop(ctx context.Context) {
 			c.d.Bot, c.botID = "@"+me.Username, me.ID
 			c.mu.Unlock()
 			c.backFromReboot(ctx, tc)
+			c.decorate(ctx, tc)
 		}
 		info, err := tc.GetChat(ctx, spec.Group.ChatID)
 		if err != nil {
@@ -687,4 +689,72 @@ func (c *controller) use(ctx context.Context, tc telegram.Client, m *telegram.Me
 		return
 	}
 	c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "🎯 Plain commands in General now go to <b>"+html.EscapeString(n)+"</b> only. <code>/use all</code> to stop.")
+}
+
+// iconFile records the icon this node gave its topic, so it is picked once.
+const iconFile = "topic-icon.jsonc"
+
+type topicIcon struct {
+	Chat  int64  `json:"chat"`
+	Topic int64  `json:"topic"`
+	Emoji string `json:"emoji"`
+}
+
+// decorate dresses the group once the bot is up: each node gives its own
+// topic a random icon (once; kept in iconFile), and the leader gives the
+// group hearthctl's photo when it has none. Best effort: each needs an
+// admin right ("manage topics", "change group info").
+func (c *controller) decorate(ctx context.Context, tc telegram.Client) {
+	spec := c.snapshot()
+	if spec.Group == nil || c.deps.DryRun {
+		return
+	}
+	c.mu.Lock()
+	botID := c.botID
+	c.mu.Unlock()
+	r, err := tc.MyRights(ctx, spec.Group.ChatID, botID)
+	if err != nil {
+		c.deps.Log.Warn("bot: read own rights", "err", err)
+		return
+	}
+	if t := spec.Group.TopicID; t != 0 && r.CanManageTopics && c.deps.StateDir != "" {
+		var done topicIcon
+		if err := readJSONC(c.deps.StateDir, iconFile, &done); err != nil || done.Chat != spec.Group.ChatID || done.Topic != t {
+			c.iconTopic(ctx, tc, spec.Group.ChatID, t)
+		}
+	}
+	if spec.Role != RoleLeader {
+		return
+	}
+	info, err := tc.GetChat(ctx, spec.Group.ChatID)
+	if err != nil || info.Photo != nil {
+		return
+	}
+	if !r.CanChangeInfo {
+		c.deps.Log.Info("bot: the group has no photo; give the bot the admin right \"Change group info\" and it sets hearthctl's")
+		return
+	}
+	if err := tc.SetChatPhoto(ctx, spec.Group.ChatID, telegram.Icon); err != nil {
+		c.deps.Log.Warn("bot: set group photo", "err", err)
+	}
+}
+
+func (c *controller) iconTopic(ctx context.Context, tc telegram.Client, chat, topic int64) {
+	icons, err := tc.TopicIcons(ctx)
+	if err != nil {
+		c.deps.Log.Warn("bot: topic icons", "err", err)
+		return
+	}
+	ic, ok := telegram.RandomIcon(icons, rand.IntN)
+	if !ok {
+		return
+	}
+	if err := tc.SetTopicIcon(ctx, chat, topic, ic.CustomEmojiID); err != nil {
+		c.deps.Log.Warn("bot: set topic icon", "err", err)
+		return
+	}
+	if err := writeJSONC(c.deps.StateDir, iconFile, "hearthctl bot: the icon this node gave its topic (delete to pick a new one).",
+		topicIcon{Chat: chat, Topic: topic, Emoji: ic.Emoji}); err != nil {
+		c.deps.Log.Warn("bot: save topic icon", "err", err)
+	}
 }

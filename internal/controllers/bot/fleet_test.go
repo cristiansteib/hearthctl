@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -437,4 +438,44 @@ func TestImpliedTicketIsAcknowledged(t *testing.T) {
 		tg.mu.Unlock()
 		return unpinned && len(tg.replies()) == 1
 	})
+}
+
+func TestRandomIconOnlyFromThePool(t *testing.T) {
+	icons := []telegram.TopicIcon{{Emoji: "🔞", CustomEmojiID: "1"}, {Emoji: "⚡\ufe0f", CustomEmojiID: "2"}, {Emoji: "💄", CustomEmojiID: "3"}}
+	for range 20 {
+		ic, ok := telegram.RandomIcon(icons, rand.IntN)
+		if !ok || ic.CustomEmojiID != "2" {
+			t.Fatalf("%+v %v", ic, ok)
+		}
+	}
+	if _, ok := telegram.RandomIcon(icons[:1], rand.IntN); ok {
+		t.Fatal("picked an icon outside the pool")
+	}
+}
+
+// A node gives its topic an icon once, and remembers it.
+func TestNodeIconsItsTopicOnce(t *testing.T) {
+	c, tg, _, _ := start(t, "role: member\nallowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}")
+	eventually(t, "icon", func() bool { tg.mu.Lock(); defer tg.mu.Unlock(); return len(tg.topicIcons) == 1 })
+	tg.mu.Lock()
+	got := tg.topicIcons[0]
+	tg.mu.Unlock()
+	if got != "7:5350" {
+		t.Fatalf("icon %s", got)
+	}
+	var saved topicIcon
+	eventually(t, "saved", func() bool { return readJSONC(c.deps.StateDir, iconFile, &saved) == nil })
+	if saved.Topic != 7 || saved.Emoji != "💻" {
+		t.Fatalf("saved %+v", saved)
+	}
+	c2 := New(runtime.Deps{StateDir: c.deps.StateDir}).(*controller)
+	_ = c2.Configure(decoder("role: member\nallowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}"))
+	c2.botID = 1
+	c2.decorate(context.Background(), telegram.Client{Token: token})
+	tg.mu.Lock()
+	n := len(tg.topicIcons)
+	tg.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("icon set again: %d", n)
+	}
 }

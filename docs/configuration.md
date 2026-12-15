@@ -171,7 +171,10 @@ hearthctl telegram join hj1.<code> --token-stdin --topic 7 < token.txt   # or re
 ```
 
 The bot must be a group admin allowed to **pin messages** and **delete messages**
-(the leader pins what it passes on, and deletes the "pinned" notices).
+(the leader pins what it passes on, and deletes the "pinned" notices). With
+**manage topics**, each node gives its topic a random icon once (kept in
+`topic-icon.jsonc` in the bot's state; delete it to pick another). With **change group
+info**, the leader gives the group hearthctl's photo when it has none.
 
 | Key | Default | Notes |
 |---|---|---|
