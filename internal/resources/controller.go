@@ -28,16 +28,16 @@ type ControllerSpec struct {
 func init() {
 	RegisterKind(Kind{
 		Name: KindController, Plural: "controllers", ShortNames: []string{"ctl"},
-		Description: "A feature of hearthctl (ddns, selfupdate): on/off, dry-run and its settings",
+		Description: "A feature of hearthctl (ddns, selfupdate, node, notifier, backup): on/off, dry-run and its settings",
 		Columns: []Column{
 			{Name: "Name", JSONPath: ".metadata.name", MinWidth: 12},
 			{Name: "Status", MinWidth: 9,
 				Expression: `has(self.status) ? self.status.phase : (self.spec.enabled ? "Unknown" : "Disabled")`,
 				Health:     phaseHealth},
-			{Name: "CPU", Priority: 1, MinWidth: 10, Description: "CPU now ↑peak, percent of one core",
-				Expression: `percent(self.status.process.cpuPercent) + " ↑" + percent(self.status.process.cpuPeakPercent)`},
+			{Name: "CPU", Priority: 1, MinWidth: 10, Description: "CPU now ↑peak, percent of one core (idle: an on-demand process that is not running)",
+				Expression: `(self.status.process.pid == 0 ? "idle" : percent(self.status.process.cpuPercent)) + " ↑" + percent(self.status.process.cpuPeakPercent)`},
 			{Name: "Memory", Priority: 1, MinWidth: 11, Description: "Memory now ↑peak: private memory plus a fair share of what is shared (PSS)",
-				Expression: `quantity(self.status.process.memoryBytes) + " ↑" + quantity(self.status.process.memoryPeakBytes)`},
+				Expression: `(self.status.process.pid == 0 ? "idle" : quantity(self.status.process.memoryBytes)) + " ↑" + quantity(self.status.process.memoryPeakBytes)`},
 			{Name: "Restarts", Priority: 2, MinWidth: 8, Description: "Process restarts (and how long ago the last one was)",
 				Expression: `self.status.process.restarts == 0 ? "0" : string(self.status.process.restarts) + " (" + age(self.status.process.startedAt) + " ago)"`,
 				Health:     `value == "0" ? "" : "warn"`},

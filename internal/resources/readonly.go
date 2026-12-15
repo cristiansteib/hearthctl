@@ -71,7 +71,7 @@ func (eventHandler) Delete(context.Context, *Env, *config.Doc, string) (ApplyRes
 }
 
 // knownSecrets are always listed, present or not.
-var knownSecrets = map[string]string{secrets.CloudflareToken: "cloudflare"}
+var knownSecrets = map[string]string{secrets.CloudflareToken: "cloudflare", "telegram-bot-token": "telegram"}
 
 type secretHandler struct{}
 

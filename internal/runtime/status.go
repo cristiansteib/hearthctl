@@ -36,19 +36,37 @@ type eventRing struct {
 	buf  []Event // len <= size; once full, a circle whose oldest entry is at head
 	head int
 	size int
+	// onAdd, if set, is called after an event is added (outside the lock).
+	onAdd func(Event)
 }
 
 func newEventRing(size int) *eventRing { return &eventRing{size: size} }
 
 func (r *eventRing) add(e Event) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if len(r.buf) < r.size {
 		r.buf = append(r.buf, e)
-		return
+	} else {
+		r.buf[r.head] = e
+		r.head = (r.head + 1) % r.size
 	}
-	r.buf[r.head] = e
-	r.head = (r.head + 1) % r.size
+	r.mu.Unlock()
+	if r.onAdd != nil {
+		r.onAdd(e)
+	}
+}
+
+// since returns the events recorded after t, oldest first.
+func (r *eventRing) since(t time.Time) []Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []Event{}
+	for i := range r.buf {
+		if e := r.at(i); e.Time.After(t) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // at returns the i-th oldest event; r.mu must be held.
@@ -440,6 +458,7 @@ type statusBook struct {
 	path   string
 	log    *slog.Logger
 	events *eventRing
+	bus    *bus
 	dirty  chan struct{}
 
 	mu    sync.Mutex
@@ -452,14 +471,20 @@ type statusBook struct {
 }
 
 func newStatusBook(path string, log *slog.Logger) *statusBook {
-	return &statusBook{
+	b := &statusBook{
 		path:   path,
 		log:    log,
 		events: newEventRing(eventRingSize),
+		bus:    newBus(),
 		dirty:  make(chan struct{}, 1),
 		cores:  map[string]*statusCore{},
 		saved:  map[string]ControllerStatus{},
 	}
+	b.events.onAdd = func(e Event) {
+		b.bus.publish(Change{Type: ChangeAdded, Kind: KindEvent, Name: e.Controller + "." + strconv.FormatInt(e.Time.UnixNano(), 10),
+			Controller: e.Controller, Time: e.Time, Object: e})
+	}
+	return b
 }
 
 func (b *statusBook) core(name, desc string) *statusCore {
@@ -468,7 +493,10 @@ func (b *statusBook) core(name, desc string) *statusCore {
 	if c, ok := b.cores[name]; ok {
 		return c
 	}
-	c := newStatusCore(name, desc, b.events, b.log.With("controller", name), b.markDirty)
+	c := newStatusCore(name, desc, b.events, b.log.With("controller", name), func() {
+		b.markDirty()
+		b.bus.publish(Change{Type: ChangeModified, Kind: KindController, Name: name, Controller: name})
+	})
 	if s, ok := b.saved[name]; ok {
 		c.st.Conditions = s.Conditions
 		if c.st.Conditions == nil {

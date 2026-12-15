@@ -45,7 +45,7 @@ func TestResourceVerbs(t *testing.T) {
 	r := exec(t, "", "api-resources", "--json")
 	var ar APIResourcesOutput
 	r.decode(t, &ar)
-	if r.code != 0 || len(ar.Resources) != 4 {
+	if r.code != 0 || len(ar.Resources) != 7 {
 		t.Fatalf("api-resources: %+v", r)
 	}
 
@@ -73,7 +73,7 @@ func TestResourceVerbs(t *testing.T) {
 		t.Fatalf("round trip: %+v", r)
 	}
 	ctl := exec(t, "", "get", "controllers", "-o", "yaml")
-	if r = exec(t, ctl.out, "apply", "-f", "-"); r.code != 0 || strings.Count(r.out, "unchanged") != 2 {
+	if r = exec(t, ctl.out, "apply", "-f", "-"); r.code != 0 || strings.Count(r.out, "unchanged") != 5 {
 		t.Fatalf("controllers round trip: %+v", r)
 	}
 	if after, _ := os.ReadFile(cfg); string(after) != string(before) {

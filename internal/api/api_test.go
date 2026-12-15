@@ -98,6 +98,13 @@ func (f *fakeBackend) Events(c string, limit int) []runtime.Event {
 }
 func (f *fakeBackend) Reload() error { return f.reloadErr }
 
+func (f *fakeBackend) Watch() (<-chan runtime.Change, func()) {
+	ch := make(chan runtime.Change, 4)
+	ch <- runtime.Change{Type: runtime.ChangeAdded, Kind: runtime.KindEvent, Name: "ddns.1", Controller: "ddns"}
+	ch <- runtime.Change{Type: runtime.ChangeModified, Kind: runtime.KindController, Name: "node", Controller: "node"}
+	return ch, func() {}
+}
+
 func socketPath(t *testing.T) string {
 	dir, err := os.MkdirTemp("", "hc") // short: sun_path is limited to ~108 bytes
 	if err != nil {
@@ -395,4 +402,25 @@ type capBackend struct{ fakeBackend }
 
 func (*capBackend) PutSecret(string, []byte) (secrets.Info, error) {
 	return secrets.Info{}, fmt.Errorf("%w (limit 32)", runtime.ErrTooManySecrets)
+}
+
+func TestWatchStreamsChanges(t *testing.T) {
+	c, _ := serve(t, &fakeBackend{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var got []string
+	stop := errors.New("enough")
+	err := c.(Watcher).Watch(ctx, func(ch runtime.Change) error {
+		got = append(got, ch.Kind+"/"+ch.Name)
+		if len(got) == 2 {
+			return stop
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("Watch: %v", err)
+	}
+	if want := "Event/ddns.1 Controller/node"; strings.Join(got, " ") != want {
+		t.Fatalf("got %v, want %s", got, want)
+	}
 }

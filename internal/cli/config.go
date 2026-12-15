@@ -51,6 +51,47 @@ controllers:
     spec:
       interval: 24h
       auto: true
+
+  # node watches this host: memory, disk, temperature, under-voltage, a
+  # read-only filesystem, a pending reboot, the clock. It runs inside the
+  # daemon (no extra process) and emits a Warning event when a condition turns
+  # True: hearthctl get node; hearthctl describe node <host>.
+  node:
+    enabled: true
+    spec:
+      interval: 1m
+      # filesystems: [/, /var/lib/hearthctl]   # default: every real filesystem
+      thresholds:
+        memoryAvailablePercent: 10
+        diskUsedPercent: 90
+        temperatureCelsius: 80
+
+  # notifier sends events (node warnings, failed backups, reboots) to the
+  # receivers below. It wakes only when an event happens and holds no memory
+  # in between. Setup: hearthctl auth telegram   # verifies, lists your chat id
+  #                    hearthctl create receiver --help
+  notifier:
+    enabled: false
+    spec:
+      receivers: []
+      # - name: me
+      #   telegram: {chatID: "<chat id>"}   # token: secret telegram-bot-token
+      #   match: {kinds: [Warning], reasons: [Rebooted]}
+
+  # backup makes encrypted (age), compressed snapshots on a schedule and keeps
+  # a restic-like retention. Destinations: a local path, S3-compatible storage
+  # or Google Drive (hearthctl auth gdrive). Restore with:
+  #   age -d -i key.txt <snapshot>.tar.gz.age | tar -xz
+  backup:
+    enabled: false
+    spec:
+      backups: []
+      # - name: etc
+      #   paths: [/etc/hearthctl]
+      #   schedule: {at: "03:30"}
+      #   destination: {local: {path: /var/backups/hearthctl}}
+      #   encryption: {recipients: ["age1..."]}   # age-keygen -y key.txt
+      #   retention: {keepDaily: 7, keepWeekly: 4, keepMonthly: 6}
 `
 
 // writeDefaultConfig atomically writes the commented default config to p

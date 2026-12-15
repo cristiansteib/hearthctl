@@ -21,7 +21,7 @@ root.
 | Command | Purpose |
 |---|---|
 | `hearthctl api-resources` | list kinds, short names, read-only or not |
-| `hearthctl get <kind> [name] [-o table\|wide\|yaml\|json\|custom-columns=…\|jsonpath=…]` | list, or show one. `-o yaml` prints applyable YAML (several objects as `---` documents); `-o json`/`--json` a `List`; `custom-columns` and `jsonpath` work as in kubectl (see [Columns](#columns)) |
+| `hearthctl get <kind> [name] [-o table\|wide\|yaml\|json\|custom-columns=…\|jsonpath=…] [-w]` | list, or show one. `--watch`/`-w` then prints each object again when it changes (with `-o json`, one object per line). `-o yaml` prints applyable YAML (several objects as `---` documents); `-o json`/`--json` a `List`; `custom-columns` and `jsonpath` work as in kubectl (see [Columns](#columns)) |
 | `hearthctl describe <kind> <name>` | spec, status, conditions and recent events of one object |
 | `hearthctl create rec <fqdn> [--zone Z] [--type A\|AAAA] [--ttl N] [--proxied] [--create] [--dry-run]` | add a DNS record. The zone is discovered from your Cloudflare account when `--zone` is omitted. Fails with `conflict` if it exists |
 | `hearthctl patch <kind> <name> -p '<merge patch>' [--dry-run]` | change fields with a JSON merge patch (RFC 7386, JSON or YAML): `-p '{"spec":{"ttl":300}}'`; `null` removes a key |
@@ -45,7 +45,10 @@ root.
 |---|---|
 | `hearthctl auth cloudflare [--token-stdin] [--via-cf-cli --zone example.com]` | store a Cloudflare token (through the daemon) |
 | `hearthctl auth status` | provider, whether a token is stored, its source, verification, and zones (never the token) |
-| `hearthctl auth remove cloudflare` | delete the stored token |
+| `hearthctl auth telegram [--token-stdin] [--secret NAME]` | store a Telegram bot token for the notifier (verified with Telegram first); lists the bot's recent chats and their ids |
+| `hearthctl auth gdrive --client-id ID [--client-secret-stdin]` | authorise Google Drive for backups (device flow, scope `drive.file`) |
+| `hearthctl auth secret <name> [--from-stdin]` | store any secret a spec refers to (S3 secret key, webhook URL) |
+| `hearthctl auth remove cloudflare\|telegram\|gdrive\|secret/<name>` | delete a stored secret |
 | `sudo hearthctl auth rotate-key` | replace the data key and re-encrypt every stored secret (root; restarts the daemon) |
 | `hearthctl config path \| show \| validate \| init` | manage the config file |
 | `hearthctl tui` | interactive terminal UI |

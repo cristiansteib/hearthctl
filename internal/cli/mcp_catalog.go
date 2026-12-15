@@ -90,6 +90,25 @@ var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 			"Cloudflare token: never ask for it or pass it through a tool. Ask the human to run `hearthctl auth cloudflare` on the host; core's auth_status shows whether one is stored.",
 		},
 	},
+	"node": {
+		instructions: []string{
+			"node_get lists this host's conditions (MemoryPressure, DiskPressure, ThermalPressure, UnderVoltage, ReadOnlyFilesystem, RebootRequired, ClockUnsynchronized); node_describe shows the details. Read-only.",
+			"Thresholds live in the controller spec: change them with node_configure.",
+		},
+	},
+	"notifier": {
+		instructions: []string{
+			"Receivers are added with notifier_apply (kind Receiver); run notifier_reconcile to send pending events.",
+			"Telegram bot tokens and webhook URLs are secrets: never ask for them or pass them through a tool. Ask the human to run `hearthctl auth telegram` (it prints the chat ids) or `hearthctl auth secret <name>` on the host.",
+		},
+	},
+	"backup": {
+		instructions: []string{
+			"Backups are added with backup_apply (kind Backup); encryption.recipients must be age public keys (age1...). Never ask for or handle the private identity.",
+			"S3 secret keys and Google Drive credentials are secrets: never pass them through a tool. Ask the human to run `hearthctl auth secret <name>` or `hearthctl auth gdrive` on the host.",
+			"backup_reconcile runs every backup now; backup_check is a dry run that writes nothing.",
+		},
+	},
 	"selfupdate": {
 		group: "self-update",
 		instructions: []string{

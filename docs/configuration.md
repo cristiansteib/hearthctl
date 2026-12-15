@@ -81,3 +81,84 @@ If `check ddns` reports `NonPublicIP`, see the CGNAT note in
 
 How updates work: [Security](security.md#update-safety) and
 [Operations](operations.md#updates).
+
+## node spec (`controllers.node.spec`)
+
+Runs inside the daemon (no extra process). Read-only: it never changes the host.
+
+| Key | Default | Notes |
+|---|---|---|
+| `interval` | `1m` | minimum `10s` |
+| `filesystems` | every real filesystem | mount points to watch, e.g. `[/, /var/lib/hearthctl]` |
+| `thresholds.memoryAvailablePercent` | `10` | `MemoryPressure` below it |
+| `thresholds.diskUsedPercent` | `90` | `DiskPressure` above it, on any watched filesystem |
+| `thresholds.temperatureCelsius` | `80` | `ThermalPressure` above it |
+
+Conditions: `MemoryPressure`, `DiskPressure`, `ThermalPressure`, `UnderVoltage`
+(Raspberry Pi, now or since boot), `ReadOnlyFilesystem`, `RebootRequired`,
+`ClockUnsynchronized`. A condition turning True emits a Warning event with its type as
+reason; clearing emits a Normal `<Type>Resolved`; a reboot emits Normal `Rebooted`.
+
+## notifier spec (`controllers.notifier.spec`)
+
+Wakes only when an event is recorded, sends what matches, and exits after 30s idle.
+Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `delete`).
+
+| Key | Default | Notes |
+|---|---|---|
+| `receivers[].name` | | DNS label |
+| `receivers[].telegram.chatID` | | from `hearthctl auth telegram` |
+| `receivers[].telegram.botTokenSecretRef` | `telegram-bot-token` | the secret holding the bot token |
+| `receivers[].webhook.url` / `urlSecretRef` | | JSON POST; use `urlSecretRef` when the URL holds a token (`hearthctl auth secret <name>`) |
+| `receivers[].match.kinds` | `[Warning]` | event kinds to send |
+| `receivers[].match.reasons` | `[Rebooted]` | extra reasons sent whatever their kind |
+| `receivers[].match.excludeReasons` | `[ReconcileFailed]` | never sent |
+| `receivers[].match.controllers` | all | only events of these controllers |
+| `receivers[].match.noResolved` | `false` | `true`: do not send `Recovered`/`*Resolved` |
+| `receivers[].repeatInterval` | `1h` | the same warning is sent again at most this often |
+
+A recovery is sent only when its warning was. A new receiver starts from now; it does
+not replay history. Delivery is at least once: a failed send is retried.
+
+## backup spec (`controllers.backup.spec`)
+
+Each entry is also a `Backup` resource (`hearthctl get bk`).
+
+| Key | Default | Notes |
+|---|---|---|
+| `backups[].name` | | DNS label; snapshots are `<name>-<UTC time>.tar.gz.age` |
+| `backups[].paths` | | absolute paths |
+| `backups[].exclude` | | globs on the base name, or absolute paths |
+| `backups[].schedule.interval` / `at` | `24h` | an interval (minimum `15m`) or a daily local time `"03:30"` |
+| `backups[].destination.local.path` | | a directory (see below for the permission) |
+| `backups[].destination.s3` | | `endpoint` (default AWS), `region` (`us-east-1`; R2: `auto`), `bucket`, `prefix`, `accessKeyID`, `secretAccessKeySecretRef` |
+| `backups[].destination.gdrive` | | `folder` (`hearthctl-backups`), `credentialsSecretRef` (`gdrive`) |
+| `backups[].encryption.recipients` | required | age public keys (`age1...`) |
+| `backups[].retention` | `keepDaily: 7, keepWeekly: 4, keepMonthly: 6` | also `keepLast`; the newest snapshot is always kept |
+
+Data streams from the files through tar, gzip and age to the destination: nothing is
+staged on disk and memory stays at a few MiB, whatever the size. Retention runs only
+after a successful upload and only touches this backup's snapshots. A failed run is
+retried after 15 minutes. `hearthctl reconcile backup` runs every backup now; `check
+backup` writes nothing.
+
+The backup runs as the `hearthctl` user with the daemon's sandbox, so it reads what
+that user can read and writes only to the state directory. A local destination needs
+a drop-in:
+
+```sh
+sudo install -d -o hearthctl -g hearthctl -m 0700 /var/backups/hearthctl
+sudo systemctl edit hearthctl     # add:
+# [Service]
+# ReadWritePaths=-/var/backups/hearthctl
+sudo systemctl restart hearthctl
+```
+
+(The `-` lets the service start even if the directory is missing.)
+
+To back up files the user cannot read, add `AmbientCapabilities=CAP_DAC_READ_SEARCH`
+and `CapabilityBoundingSet=CAP_DAC_READ_SEARCH` in the same drop-in (read-only access
+to every file; think twice).
+
+Restore anywhere with the stock tools: `age -d -i key.txt etc-….tar.gz.age | tar -xz`.
+Keep the age identity off the host, or a thief who takes the disk takes the backups too.

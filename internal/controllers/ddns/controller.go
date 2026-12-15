@@ -126,6 +126,8 @@ func init() {
 		Name:        Name,
 		Description: Description,
 		Factory:     New,
+		// The Cloudflare token is the only secret ddns reads.
+		Secrets: func(func(any) error) ([]string, error) { return []string{secrets.CloudflareToken}, nil },
 	})
 }
 

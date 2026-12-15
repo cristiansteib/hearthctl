@@ -42,6 +42,25 @@ hint. The token is verified before it is stored, is least-privilege (Zone:Read a
 DNS:Edit), and is never printed or logged. Tokens are not kept in the config file. How
 to store one: [CLI reference](cli.md#storing-a-cloudflare-token).
 
+### Mounted secrets
+
+A controller gets only the secrets its spec names (`botTokenSecretRef`,
+`secretAccessKeySecretRef`, `credentialsSecretRef`, `urlSecretRef`, and the Cloudflare
+token for ddns), read-only. Controller processes never open the secret store: they
+lack `CREDENTIALS_DIRECTORY` and ask the daemon for a secret by name over their pipe,
+and the daemon refuses any name their current spec does not reference. A compromised
+notifier cannot read the Cloudflare token, and no controller can write or list secrets.
+Errors are scrubbed so a token in a URL (Telegram puts it in the path) is never logged.
+
+### Backups
+
+Snapshots are encrypted with [age](https://age-encryption.org) (X25519, ChaCha20-Poly1305)
+to the recipients in the spec before they leave the host, so the storage provider sees
+only ciphertext. The private identity is never needed on the host. Google Drive access
+uses the `drive.file` scope: hearthctl can see only the files it created, not the rest
+of the Drive; old snapshots are moved to the trash, not erased. Retention never touches a
+file whose name is not one of that backup's snapshot names.
+
 ### Encryption at rest
 
 Every secret is a file `<name>.enc` (0600), encrypted with AES-256-GCM under a 32-byte
@@ -96,7 +115,9 @@ store it again with `hearthctl auth cloudflare`.
 
 ## Safety properties
 
-- Nothing external is ever deleted. `hearthctl delete rec/<name>` only stops managing a record.
+- Nothing external is ever deleted. `hearthctl delete rec/<name>` only stops managing a
+  record. The one exception is backup retention, which removes only its own expired
+  snapshots, and only after a new one was stored.
 - Data that fails validation is never written. A record is updated only when
   `quorum` independent sources agree on the address.
 - Every command supports dry-run.

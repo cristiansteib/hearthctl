@@ -39,7 +39,7 @@ func toolMap(f mcpFeature) map[string]mcp.Tool {
 func TestMCPCatalog(t *testing.T) {
 	fs := testFeatures(t, nil)
 	core, ddns, su := toolMap(fs["core"]), toolMap(fs["ddns"]), toolMap(fs["selfupdate"])
-	if len(fs) != 3 {
+	if len(fs) != 6 {
 		t.Fatalf("features: %v", fs)
 	}
 	wantCore := []string{"status", "version", "api_resources", "get", "describe", "create", "apply", "patch", "delete",
@@ -286,7 +286,7 @@ func TestMCPStdioRoundTrip(t *testing.T) {
 	c, stop = serveSession(t, "core")
 	c.call(1, "initialize", map[string]any{"protocolVersion": "2024-11-05"})
 	res = c.call(2, "tools/call", map[string]any{"name": "features"})
-	if fs := res["structuredContent"].(map[string]any)["features"].([]any); res["isError"] != false || len(fs) != 3 {
+	if fs := res["structuredContent"].(map[string]any)["features"].([]any); res["isError"] != false || len(fs) != 6 {
 		t.Fatalf("features: %v", res)
 	}
 	res = c.call(3, "tools/call", map[string]any{"name": "config_show"})
@@ -301,7 +301,7 @@ func TestMCPCommands(t *testing.T) {
 	r := exec(t, "", "mcp", "list", "--json")
 	var l MCPListOutput
 	r.decode(t, &l)
-	if r.code != 0 || len(l.Features) != 3 || l.Features[0].Name != "core" || l.Features[1].Tools != 12 {
+	if r.code != 0 || len(l.Features) != 6 || l.Features[0].Name != "core" || l.Features[2].Name != "ddns" || l.Features[2].Tools != 12 {
 		t.Fatalf("list: %+v", l)
 	}
 	r = exec(t, "", "mcp", "config", "--feature", "ddns", "--ssh", "pi@host", "--json")
@@ -314,7 +314,7 @@ func TestMCPCommands(t *testing.T) {
 	r = exec(t, "", "mcp", "config")
 	mc = MCPConfigOutput{}
 	r.decode(t, &mc)
-	if e := mc.MCPServers["hearthctl-core"]; e.Command != "hearthctl" || strings.Join(e.Args, " ") != "mcp serve core" || len(mc.MCPServers) != 3 {
+	if e := mc.MCPServers["hearthctl-core"]; e.Command != "hearthctl" || strings.Join(e.Args, " ") != "mcp serve core" || len(mc.MCPServers) != 6 {
 		t.Fatalf("config all: %+v", mc)
 	}
 	if r = exec(t, "", "mcp", "config", "--feature", "nope", "--json"); r.code != 3 {

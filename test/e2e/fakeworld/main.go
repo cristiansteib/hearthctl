@@ -61,7 +61,11 @@ type world struct {
 	published   map[string]bool
 	latestCalls int
 	notModified int
+	tgMessages  []map[string]any
 }
+
+// tgToken is the bot token fakeworld's Telegram accepts.
+const tgToken = "123456:e2e-bot-token"
 
 func newWorld(dir string) *world {
 	return &world{
@@ -126,6 +130,12 @@ func (w *world) handler() http.Handler {
 		w.failStatus, w.failCount = st, n
 		w.mu.Unlock()
 		io.WriteString(rw, "ok\n")
+	})
+	mux.HandleFunc("/tg/", w.handleTG)
+	mux.HandleFunc("/_ctl/tg/messages", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		json.NewEncoder(rw).Encode(append([]map[string]any{}, w.tgMessages...))
 	})
 	mux.HandleFunc("/gh/repos/", w.handleGH)
 	mux.HandleFunc("/_ctl/gh/stats", func(rw http.ResponseWriter, _ *http.Request) {
@@ -549,4 +559,35 @@ func (w *world) handleDownload(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(rw, r, filepath.Join(w.releasesDir, p[0], p[1]))
+}
+
+// handleTG fakes the Telegram Bot API: /tg/bot<token>/<method>.
+func (w *world) handleTG(rw http.ResponseWriter, r *http.Request) {
+	tok, method, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/tg/bot"), "/")
+	rw.Header().Set("Content-Type", "application/json")
+	if tok != tgToken {
+		rw.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(rw, `{"ok":false,"error_code":401,"description":"Unauthorized"}`)
+		return
+	}
+	switch method {
+	case "getMe":
+		io.WriteString(rw, `{"ok":true,"result":{"id":123456,"is_bot":true,"username":"e2e_bot"}}`)
+	case "getUpdates":
+		io.WriteString(rw, `{"ok":true,"result":[{"update_id":1,"message":{"chat":{"id":4242,"type":"private","first_name":"Alice"}}}]}`)
+	case "sendMessage":
+		var m map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			rw.WriteHeader(http.StatusBadRequest)
+			io.WriteString(rw, `{"ok":false,"error_code":400,"description":"Bad Request"}`)
+			return
+		}
+		w.mu.Lock()
+		w.tgMessages = append(w.tgMessages, m)
+		w.mu.Unlock()
+		io.WriteString(rw, `{"ok":true,"result":{"message_id":1}}`)
+	default:
+		rw.WriteHeader(http.StatusNotFound)
+		io.WriteString(rw, `{"ok":false,"error_code":404,"description":"Not Found"}`)
+	}
 }

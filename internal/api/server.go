@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ type Backend interface {
 	PutSecret(name string, value []byte) (secrets.Info, error)
 	DeleteSecret(name string) error
 	CloudflareZones(ctx context.Context) ([]cloudflare.Zone, error)
+	Watch() (<-chan runtime.Change, func())
 }
 
 // *runtime.Manager's methods match Backend exactly, so it is used directly;
@@ -170,6 +172,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+PathSecrets+"/{name}", s.deleteSecret)
 	mux.HandleFunc("GET "+PathCloudflareZones, s.cloudflareZones)
 	mux.HandleFunc("GET "+PathEvents, s.events)
+	mux.HandleFunc("GET "+PathWatch, s.watch)
 	mux.HandleFunc("POST "+PathReload, s.reload)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, Error{Code: CodeNotFound, Message: r.Method + " " + r.URL.Path + " is not an API route"})
@@ -365,7 +368,49 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, s.b.Events(ctrl, limit))
+	evs := s.b.Events(ctrl, limit)
+	if v := q.Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, Error{Code: CodeInvalidArgument, Message: "since must be an RFC 3339 time"})
+			return
+		}
+		evs = slices.DeleteFunc(evs, func(e runtime.Event) bool { return !e.Time.After(t) })
+	}
+	writeJSON(w, http.StatusOK, evs)
+}
+
+// watchBookmark is how often an idle watch stream gets a keep-alive line.
+var watchBookmark = 30 * time.Second
+
+// watch streams every change the daemon records, one JSON line each.
+func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
+	ch, stop := s.b.Watch()
+	defer stop()
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	enc := json.NewEncoder(w)
+	t := time.NewTicker(watchBookmark)
+	defer t.Stop()
+	for {
+		var c runtime.Change
+		select {
+		case <-r.Context().Done():
+			return
+		case <-t.C:
+			c = runtime.Change{Type: ChangeBookmark, Time: time.Now()}
+		case next, ok := <-ch:
+			if !ok {
+				return // too slow: the client lists again and re-watches
+			}
+			c = next
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(writeSlack))
+		if enc.Encode(c) != nil || rc.Flush() != nil {
+			return
+		}
+	}
 }
 
 func (s *Server) reload(w http.ResponseWriter, r *http.Request) {

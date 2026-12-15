@@ -125,6 +125,27 @@ Use `log/slog` for logging; stdlib `net/http` for HTTP.
   systemd restarts it). `STATUS=` line summarises e.g. "2 controllers, ddns Ready".
 - Shutdown on SIGINT/SIGTERM: `STOPPING=1`, stop accepting API, cancel controllers,
   wait ≤10s, flush status.
+- Process modes (`Registration.Process`): `ProcessLongLived` (default, above);
+  `ProcessOnDemand`: the child is spawned for a reconcile and retired after
+  `IdleExit` (default 30s) without one, so a controller that runs rarely (notifier,
+  backup) holds no memory in between; an idle exit is not a restart and the CPU/Memory
+  columns show `idle ↑peak`; `ProcessInDaemon`: a goroutine of the daemon, for a
+  controller cheaper than a process (node: a few /proc reads a minute).
+  `Registration.ReconcileTimeout` overrides the 2m timeout (backup: 6h), and the
+  watchdog uses the same per-controller limit.
+- API server and watches: the daemon publishes a `Change{type, kind, name, controller,
+  object}` for every event (Added) and controller status change (Modified) on an
+  in-memory bus. `GET /v1/watch` streams it as NDJSON (a Bookmark line every 30s;
+  `get --watch` uses it); a subscriber that falls 256 changes behind is dropped and must
+  re-list. `Registration.Watches` names kinds a controller reacts to: the manager
+  enqueues a reconcile (reason `watch`) when one changes, ignoring changes the
+  controller caused itself. The notifier watches `Event`; a controller in a child
+  reads events since a time through the daemon (`getEvents`).
+- Mounted secrets: `Registration.Secrets(decode)` returns the secret names a spec
+  references. The controller's `Deps.Secrets` is a read-only scope of only those names,
+  updated with the spec. Children never get `CREDENTIALS_DIRECTORY`; they ask the
+  daemon (`getSecret`, protocol 2), which answers from the scope. Asks time out after
+  15s.
 
 ## Config
 
@@ -194,6 +215,37 @@ Reconcile (key = DefaultKey; one pass handles all records):
   the truth. The manager passes `manual` for `Trigger` and re-queues the next run with
   `resync` (never carrying `manual`/`config` forward); when requests coalesce in the work
   queue, `manual` beats `config` beats the rest.
+
+## node controller
+
+Reads /proc and /sys only (meminfo, loadavg, uptime, PID 1's mountinfo because the
+daemon's own view is its sandbox, statfs, thermal zones, the Pi firmware's
+`get_throttled` or the `rpi_volt` hwmon, `/run/reboot-required`, timesync). It runs
+in the daemon, publishes a read-only `Node` object named after the host, and keeps the
+last conditions in `node/state.jsonc`, written only on a transition, so it emits
+Warning/`*Resolved`/`Rebooted` events across restarts without repeating them. Its own
+conditions: Ready, and Degraded while any node condition is True.
+
+## notifier controller
+
+On demand, watching `Event`. A reconcile reads events since each receiver's cursor
+(state `notifier/state.jsonc`), sends the matching ones (Telegram: HTML, escaped, at
+most 15 per message; webhook: JSON), and advances the cursor only after a send
+succeeded (at least once). It remembers which warnings it sent (`open`) to send their
+recovery and to rate-limit repeats (`repeatInterval`). Telegram 429 `retry_after` is
+honoured.
+
+## backup controller
+
+On demand, 6h timeout. Each backup is due by `schedule` (interval since the last
+success, or a daily time); a manual reconcile runs all. A run streams tar → gzip →
+age → a `Driver` (`Put/List/Delete/Describe`): `local` (write `.partial`, fsync,
+rename, `O_NOFOLLOW`), `s3` (SigV4 by hand, PutObject below 5 MiB, else multipart in
+5 MiB parts, aborted on error), `gdrive` (OAuth refresh token, resumable upload in
+1 MiB chunks, delete = trash). Memory is bounded by one part buffer. After a successful
+upload, retention (keepLast/Daily/Weekly/Monthly, restic-like) deletes expired
+snapshots of that backup only. The process lowers its CPU and I/O priority. A failed
+run is retried after 15m (`RetryAfter`). State: `backup/state.jsonc`.
 
 ## Cloudflare provider + auth
 

@@ -52,6 +52,9 @@ needs and sees a short tool list instead of the whole command tree:
 | `core` | `hearthctl mcp serve core` | health, every resource kind (get/describe/create/apply/patch/delete), controllers, config, auth status, feature discovery |
 | `ddns` | `hearthctl mcp serve ddns` | Cloudflare DNS records pointed at this host |
 | `selfupdate` | `hearthctl mcp serve selfupdate` | release checks for hearthctl itself |
+| `node` | `hearthctl mcp serve node` | this host's health conditions (read-only) |
+| `notifier` | `hearthctl mcp serve notifier` | receivers for event notifications |
+| `backup` | `hearthctl mcp serve backup` | encrypted, scheduled backups |
 
 Every controller compiled into the binary gets its own server. `hearthctl mcp list`
 shows them with their tools.

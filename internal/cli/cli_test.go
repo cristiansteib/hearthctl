@@ -308,8 +308,8 @@ func TestRecordAndControllerVerbs(t *testing.T) {
 	r = exec(t, "", "get", "controllers", "--json")
 	var l resources.List
 	r.decode(t, &l)
-	if r.code != 0 || len(l.Items) != 2 || l.Items[0].Metadata.Name != "ddns" || l.Items[0].Status != nil ||
-		l.Items[0].SpecJSON.(map[string]any)["enabled"] != true {
+	if r.code != 0 || len(l.Items) != 5 || l.Items[1].Metadata.Name != "ddns" || l.Items[1].Status != nil ||
+		l.Items[1].SpecJSON.(map[string]any)["enabled"] != true {
 		t.Fatalf("get controllers: %+v", r)
 	}
 	if r = exec(t, "", "delete", "rec", "home.example.com", "--json"); r.code != 0 {

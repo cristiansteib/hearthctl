@@ -17,7 +17,9 @@ import (
 //	GET  /v1/controllers                     -> []runtime.ControllerStatus (includes disabled, compiled-in ones)
 //	GET  /v1/controllers/{name}              -> runtime.ControllerStatus
 //	POST /v1/controllers/{name}/reconcile    body ReconcileRequest -> runtime.ControllerStatus
-//	GET  /v1/events?controller=&limit=       -> []runtime.Event (newest first)
+//	GET  /v1/events?controller=&limit=&since= -> []runtime.Event (newest first; since: RFC 3339, events after it)
+//	GET  /v1/watch                           -> stream of runtime.Change, one JSON object per line, until the
+//	                                          client hangs up; a {"type":"Bookmark"} line every 30s keeps it alive
 //	POST /v1/reload                          -> Health (re-read config now; normally fsnotify does it)
 //	POST /v1/controllers/{name}/check        -> runtime.ControllerStatus (dry-run on a throwaway instance; works when disabled)
 //	                                          (429 "unavailable": one check at a time, one per 10s per controller)
@@ -31,6 +33,7 @@ const (
 	PathEvents      = "/v1/events"
 	PathReload      = "/v1/reload"
 	PathSecrets     = "/v1/secrets"
+	PathWatch       = "/v1/watch"
 	// PathCloudflareZones lists Cloudflare zones visible to the stored token.
 	// Errors: not_found (no token stored; hint `hearthctl auth cloudflare`),
 	// permission_denied (Cloudflare rejected the token).
@@ -109,6 +112,18 @@ type Client interface {
 	PutSecret(ctx context.Context, name, value string) (secrets.Info, error)
 	DeleteSecret(ctx context.Context, name string) error
 }
+
+// Watcher is implemented by the Client returned from NewClient (a separate
+// interface, like ZoneLister, so Client fakes keep compiling).
+type Watcher interface {
+	// Watch calls f for every change the daemon records until ctx ends, f
+	// returns an error, or the daemon drops the stream (then it returns an
+	// error: list again and re-watch).
+	Watch(ctx context.Context, f func(runtime.Change) error) error
+}
+
+// ChangeBookmark is the keep-alive line of GET /v1/watch.
+const ChangeBookmark = "Bookmark"
 
 // ZoneLister is implemented by the Client returned from NewClient. It is a
 // separate interface (instead of a Client method) so existing Client fakes
