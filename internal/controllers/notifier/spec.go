@@ -92,7 +92,7 @@ type Match struct {
 	// Kinds: Warning and/or Normal (default [Warning]).
 	Kinds []string `yaml:"kinds,omitempty" json:"kinds,omitempty"`
 	// Reasons: events with these reasons are sent whatever their kind
-	// (default [Rebooted]).
+	// (default [Rebooted, Started]: the host booted, hearthctl started).
 	Reasons []string `yaml:"reasons,omitempty" json:"reasons,omitempty"`
 	// ExcludeReasons are never sent (default [ReconcileFailed]: a single
 	// failed attempt; persistent failures are sent as Failed).
@@ -113,7 +113,7 @@ func (m Match) withDefaults() Match {
 		m.Kinds = []string{string(runtime.EventWarning)}
 	}
 	if m.Reasons == nil {
-		m.Reasons = []string{"Rebooted"}
+		m.Reasons = []string{"Rebooted", runtime.ReasonStarted}
 	}
 	if m.ExcludeReasons == nil {
 		m.ExcludeReasons = []string{"ReconcileFailed"}

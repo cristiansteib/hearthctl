@@ -63,6 +63,7 @@ type world struct {
 	notModified int
 	tgMessages  []map[string]any
 	tgUpdates   []map[string]any
+	tgCalls     []string
 }
 
 // tgToken is the bot token fakeworld's Telegram accepts.
@@ -140,6 +141,11 @@ func (w *world) handler() http.Handler {
 		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
 		text, _ := io.ReadAll(r.Body)
 		w.tgPush(from, string(text))
+	})
+	mux.HandleFunc("/_ctl/tg/calls", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		json.NewEncoder(rw).Encode(w.tgCalls)
 	})
 	mux.HandleFunc("/_ctl/tg/messages", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()
@@ -617,6 +623,11 @@ func (w *world) handleTG(rw http.ResponseWriter, r *http.Request) {
 		w.tgMessages = append(w.tgMessages, m)
 		w.mu.Unlock()
 		io.WriteString(rw, `{"ok":true,"result":{"message_id":1}}`)
+	case "setMyDescription", "setMyShortDescription", "setMyProfilePhoto", "leaveChat", "setChatPhoto":
+		w.mu.Lock()
+		w.tgCalls = append(w.tgCalls, method)
+		w.mu.Unlock()
+		io.WriteString(rw, `{"ok":true,"result":true}`)
 	default:
 		rw.WriteHeader(http.StatusNotFound)
 		io.WriteString(rw, `{"ok":false,"error_code":404,"description":"Not Found"}`)

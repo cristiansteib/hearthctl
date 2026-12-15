@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 )
 
 const (
@@ -38,15 +39,29 @@ type Spec struct {
 	// (default telegram-bot-token). One bot per node: see the package doc.
 	BotTokenSecretRef string `yaml:"botTokenSecretRef,omitempty" json:"botTokenSecretRef,omitempty"`
 	// AllowedUsers are the Telegram user ids allowed to send commands
-	// (required). Everyone else is ignored without a reply.
+	// (required, unless pairing). Everyone else is ignored without a reply.
 	AllowedUsers []int64 `yaml:"allowedUsers" json:"allowedUsers"`
 	// Reconcile allows /reconcile <controller> (default true). The read-only
 	// commands and /check (a dry run) are always allowed.
 	Reconcile *bool `yaml:"reconcile,omitempty" json:"reconcile,omitempty"`
-	// Group, when set, is the one group the bot answers in (private chats
-	// with allowed users always work).
+	// Group is the one group the bot answers in (private chats with allowed
+	// users always work). Without it the bot answers in no group, and it
+	// leaves any group it is added to other than this one.
 	Group *Group `yaml:"group,omitempty" json:"group,omitempty"`
+	// Pairing is set by `hearthctl telegram setup` for a few minutes: whoever
+	// sends /pair <code> becomes the owner (allowed user), and the chat it is
+	// sent in (a group topic, or a private chat) becomes the bot's place.
+	Pairing *Pairing `yaml:"pairing,omitempty" json:"pairing,omitempty"`
 }
+
+// Pairing is a one-time pairing code (only its hash is stored).
+type Pairing struct {
+	CodeHash string    `yaml:"codeHash" json:"codeHash"` // sha256 of the code, hex
+	Expires  time.Time `yaml:"expires" json:"expires"`
+}
+
+// active says whether the pairing can still be used.
+func (p *Pairing) active(now time.Time) bool { return p != nil && now.Before(p.Expires) }
 
 // Group is the fleet group.
 type Group struct {
@@ -71,18 +86,24 @@ func (s Spec) withDefaults() Spec {
 	return s
 }
 
-var secretNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+var (
+	secretNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	hashRe       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // Validate checks the spec without I/O.
 func (s Spec) Validate() error {
 	var errs []error
-	if len(s.AllowedUsers) == 0 {
+	if len(s.AllowedUsers) == 0 && s.Pairing == nil {
 		errs = append(errs, errors.New("allowedUsers: list the Telegram user ids allowed to send commands (`hearthctl auth telegram` shows yours after you message the bot)"))
 	}
 	for _, u := range s.AllowedUsers {
 		if u <= 0 {
 			errs = append(errs, fmt.Errorf("allowedUsers: %d is not a user id (groups are negative; list people)", u))
 		}
+	}
+	if p := s.Pairing; p != nil && !hashRe.MatchString(p.CodeHash) {
+		errs = append(errs, errors.New("pairing.codeHash: want a sha256 in hex (set by hearthctl telegram setup)"))
 	}
 	if g := s.Group; g != nil {
 		if g.ChatID >= 0 {

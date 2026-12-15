@@ -114,7 +114,7 @@ var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 	"bot": {
 		instructions: []string{
 			"The bot answers Telegram commands (/status, /node, /ip, /events, /reconcile, /check) from spec.allowedUsers only. It needs its own bot per node: a bot has a single reader of its messages.",
-			"Bot tokens are secrets: never ask for one or pass it through a tool. Ask the human to run `hearthctl auth telegram --secret <name>` on the host.",
+			"To connect a node, ask the human to create a bot with @BotFather and run `hearthctl telegram setup` on the host, then tap the link it prints. Never ask for a bot token or pass it through a tool.",
 		},
 	},
 	"backup": {

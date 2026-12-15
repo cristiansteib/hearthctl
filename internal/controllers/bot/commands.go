@@ -365,3 +365,6 @@ func cloudflareTrace(ctx context.Context) (v4, v6 string) {
 	}
 	return get("https://1.1.1.1/cdn-cgi/trace"), get("https://[2606:4700:4700::1111]/cdn-cgi/trace")
 }
+
+// Menu is the bot's command menu (setMyCommands).
+func Menu() []telegram.Command { return slices.Clone(menu) }

@@ -2,8 +2,12 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"os"
@@ -66,7 +70,25 @@ type Details struct {
 	Handled     int        `json:"handled"`
 	Ignored     int        `json:"ignored"` // from users not allowed, or too old
 	LastCommand *time.Time `json:"lastCommand,omitempty"`
+	// Paired is the result of a /pair with the current code, for
+	// `hearthctl telegram setup` to write into the spec.
+	Paired *Paired `json:"paired,omitempty"`
 }
+
+// Paired is who sent /pair, and where.
+type Paired struct {
+	CodeHash  string `json:"codeHash"`
+	User      int64  `json:"user"`
+	UserName  string `json:"userName,omitempty"`
+	ChatID    int64  `json:"chatID"`
+	ChatType  string `json:"chatType"`
+	ChatTitle string `json:"chatTitle,omitempty"`
+	TopicID   int64  `json:"topicID,omitempty"`
+}
+
+// maxPairFailures: wrong codes before a pairing stops working (a 6-digit
+// code then has a 5 in a million chance of being guessed).
+const maxPairFailures = 5
 
 // StableDetails leaves the counters out of what is persisted: answering
 // commands must not rewrite status.jsonc.
@@ -90,6 +112,9 @@ type controller struct {
 	msg     string // the Ready message for the current state
 	recent  map[int64][]time.Time
 	enqueue func(runtime.Request)
+	// pairFailures counts wrong /pair codes per code hash.
+	pairFailures map[string]int
+	botID        int64
 }
 
 // New builds the bot. No I/O happens here.
@@ -104,7 +129,7 @@ func New(deps runtime.Deps) runtime.Controller {
 	return &controller{deps: deps, host: host, lookupIP: cloudflareTrace,
 		// Longer than the long poll.
 		http: &http.Client{Timeout: pollWait + 20*time.Second},
-		spec: DefaultSpec().withDefaults(), d: Details{State: StateStarting}, recent: map[int64][]time.Time{}}
+		spec: DefaultSpec().withDefaults(), d: Details{State: StateStarting}, recent: map[int64][]time.Time{}, pairFailures: map[string]int{}}
 }
 
 func (c *controller) Name() string                  { return Name }
@@ -252,6 +277,7 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 			lastTok = tok
 			c.mu.Lock()
 			c.d.Bot = "@" + me.Username
+			c.botID = me.ID
 			c.mu.Unlock()
 			c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
 		}
@@ -270,8 +296,11 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 		c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
 		for _, u := range ups {
 			offset = max(offset, u.ID+1)
-			if u.Message != nil {
+			switch {
+			case u.Message != nil:
 				c.handle(ctx, tc, me.Username, u.Message)
+			case u.MyChatMember != nil && u.MyChatMember.Joined():
+				c.guard(ctx, tc, u.MyChatMember.Chat)
 			}
 		}
 		if len(ups) > 0 {
@@ -321,11 +350,19 @@ func (c *controller) handle(ctx context.Context, tc telegram.Client, botName str
 	c.mu.Lock()
 	spec := c.spec
 	c.mu.Unlock()
+	now := time.Now()
+	if !c.guard(ctx, tc, m.Chat) {
+		return
+	}
 	cmd, arg, named, ok := parseAddressed(m.Text, botName)
+	// /start <code> comes from the links `hearthctl telegram setup` prints.
+	if ok && (cmd == "pair" || cmd == "start" && arg != "" && spec.Pairing.active(now)) {
+		c.pair(ctx, tc, spec, m, arg, now)
+		return
+	}
 	if !ok || !inScope(spec.Group, m, named) {
 		return // not a command, or one for another bot or node
 	}
-	now := time.Now()
 	allowed := m.From != nil && !m.From.IsBot && slices.Contains(spec.AllowedUsers, m.From.ID)
 	if !allowed || now.Sub(time.Unix(m.Date, 0)) > maxAge {
 		c.mu.Lock()
@@ -385,16 +422,140 @@ func (c *controller) allow(user int64, now time.Time) bool {
 	return true
 }
 
-// inScope says whether a message is for this node. Private chats always are.
-// With a group set, only that group is; in a group with topics, this node's
+// inScope says whether a message is for this node. Private chats always are
+// (only allowed users are answered). Of groups, only the configured one is; in a group with topics, this node's
 // topic and General are, and another node's topic only when the command
 // names this bot.
 func inScope(g *Group, m *telegram.Message, named bool) bool {
-	if m.Chat.Type == "private" || g == nil {
+	if m.Chat.Type == "private" {
 		return true
 	}
-	if m.Chat.ID != g.ChatID {
+	if g == nil || m.Chat.ID != g.ChatID {
 		return false
 	}
 	return named || g.TopicID == 0 || !m.IsTopic || m.TopicID == g.TopicID
+}
+
+// guard keeps the bot out of chats it does not belong to: it leaves any
+// group or channel other than the configured group, except while a pairing
+// is open (the owner adds the bot to the group, then sends /pair there).
+func (c *controller) guard(ctx context.Context, tc telegram.Client, chat telegram.Chat) bool {
+	if chat.Type == "private" {
+		return true
+	}
+	c.mu.Lock()
+	spec := c.spec
+	c.mu.Unlock()
+	if spec.Group != nil && chat.ID == spec.Group.ChatID {
+		return true
+	}
+	if spec.Pairing.active(time.Now()) {
+		return true
+	}
+	c.mu.Lock()
+	c.d.Ignored++
+	c.mu.Unlock()
+	c.deps.Log.Warn("bot: leaving a chat it was not set up for", "chatType", chat.Type)
+	c.deps.Status.Event(runtime.EventWarning, "LeftChat",
+		fmt.Sprintf("someone added the bot to a %s it is not set up for; it left", chat.Type))
+	if err := tc.LeaveChat(ctx, chat.ID); err != nil {
+		c.deps.Log.Warn("bot: leave chat", "err", err)
+	}
+	return false
+}
+
+// pair accepts the one-time code: the sender becomes the owner and the chat
+// the bot's place; `hearthctl telegram setup` reads Details.Paired and
+// writes the spec. Wrong codes get no reply, and the code stops working
+// after maxPairFailures of them.
+func (c *controller) pair(ctx context.Context, tc telegram.Client, spec Spec, m *telegram.Message, code string, now time.Time) {
+	p := spec.Pairing
+	if !p.active(now) || m.From == nil || m.From.IsBot || now.Sub(time.Unix(m.Date, 0)) > maxAge {
+		return
+	}
+	c.mu.Lock()
+	failed := c.pairFailures[p.CodeHash]
+	done := c.d.Paired != nil && c.d.Paired.CodeHash == p.CodeHash
+	c.mu.Unlock()
+	if failed >= maxPairFailures || done {
+		return
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(code)))
+	want, _ := hex.DecodeString(p.CodeHash)
+	if subtle.ConstantTimeCompare(sum[:], want) != 1 {
+		c.mu.Lock()
+		c.pairFailures[p.CodeHash]++
+		c.d.Ignored++
+		n := c.pairFailures[p.CodeHash]
+		c.mu.Unlock()
+		if n == maxPairFailures {
+			c.deps.Status.Event(runtime.EventWarning, "PairingLocked",
+				fmt.Sprintf("%d wrong pairing codes: this code no longer works; run hearthctl telegram setup again", n))
+		}
+		return
+	}
+	pd := &Paired{CodeHash: p.CodeHash, User: m.From.ID, UserName: m.From.Username, ChatID: m.Chat.ID,
+		ChatType: m.Chat.Type, ChatTitle: m.Chat.Title}
+	var topic int64
+	if m.IsTopic {
+		topic = m.TopicID
+	}
+	created := false
+	if m.Chat.Type != "private" {
+		topic, created = c.settleIn(ctx, tc, m.Chat, topic)
+	}
+	pd.TopicID = topic
+	c.mu.Lock()
+	c.d.Paired = pd
+	d := c.d
+	c.mu.Unlock()
+	c.deps.Status.SetDetails(d)
+	c.deps.Status.Event(runtime.EventNormal, "Paired", fmt.Sprintf("paired in a %s chat", m.Chat.Type))
+	where := "here"
+	if m.Chat.Type != "private" {
+		where = "in this chat"
+		if topic != 0 {
+			where = "in this topic"
+		}
+	}
+	msg := fmt.Sprintf("✅ <b>%s</b> is paired. I answer only you, and post this node's alerts %s. Try /status.", html.EscapeString(c.host), where)
+	replyTo := m.ID
+	if created {
+		replyTo = 0 // the command is in General; the welcome opens the new topic
+	}
+	if err := tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), msg, topic, replyTo); err != nil {
+		c.deps.Log.Warn("bot: pairing reply", "err", err)
+	}
+}
+
+// settleIn makes the bot at home in a group it was paired in: in a group
+// with topics, paired from General, it creates its own topic (named after
+// the host) when it may manage topics; it gives the group hearthctl's icon
+// when the group has no photo and the bot may change it. Both are best
+// effort: without the rights it uses the chat (or topic) it was paired in.
+func (c *controller) settleIn(ctx context.Context, tc telegram.Client, chat telegram.Chat, topic int64) (int64, bool) {
+	c.mu.Lock()
+	botID := c.botID
+	c.mu.Unlock()
+	r, err := tc.MyRights(ctx, chat.ID, botID)
+	if err != nil {
+		c.deps.Log.Warn("bot: read own rights", "err", err)
+		return topic, false
+	}
+	created := false
+	if topic == 0 && chat.IsForum && r.CanManageTopics {
+		if id, err := tc.CreateTopic(ctx, chat.ID, c.host, "🖥"); err != nil {
+			c.deps.Log.Warn("bot: create topic", "err", err)
+		} else {
+			topic, created = id, true
+		}
+	}
+	if r.CanChangeInfo {
+		if info, err := tc.GetChat(ctx, chat.ID); err == nil && info.Photo == nil {
+			if err := tc.SetChatPhoto(ctx, chat.ID, telegram.Icon); err != nil {
+				c.deps.Log.Warn("bot: set group photo", "err", err)
+			}
+		}
+	}
+	return topic, created
 }

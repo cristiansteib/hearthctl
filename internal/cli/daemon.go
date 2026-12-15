@@ -65,6 +65,9 @@ type compResult struct {
 }
 
 func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
+	if err := noDump(); err != nil {
+		return fmt.Errorf("protect the daemon's memory: %w", err)
+	}
 	paths := e.paths()
 	lvlStr := e.logLevel
 	if lvlStr == "" {
@@ -186,6 +189,9 @@ func newControllerHostCmd(e *cliEnv) *cobra.Command {
 			// kills it when the daemon dies). systemd's stop signal reaches the
 			// whole cgroup; ignoring it lets the daemon stop controllers in order.
 			signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			if err := noDump(); err != nil {
+				return fmt.Errorf("protect the controller's memory: %w", err)
+			}
 			// A controller waits on the network and keeps a small heap: one
 			// CPU and an earlier GC keep its memory close to what it uses
 			// (the host also returns freed memory after each reconcile).

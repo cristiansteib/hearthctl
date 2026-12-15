@@ -54,6 +54,12 @@ Errors are scrubbed so a token in a URL (Telegram puts it in the path) is never 
 
 ### Chat bot
 
+The owner is set by pairing: `hearthctl telegram setup` (run by an admin on the host)
+makes a random 6-digit code; only its SHA-256 goes in the config, it expires after 10
+minutes, works once, and stops working after 5 wrong attempts (compared in constant
+time). The bot leaves every group or channel other than the one it was paired in, so
+nobody can add it to their group to read or talk to it.
+
 The bot acts only for the Telegram user ids in `allowedUsers` (Telegram sets the
 sender; it cannot be forged by a chat member). Everyone else gets no reply at all, and
 messages older than 2 minutes are dropped, so nothing queued while a node was offline
@@ -62,6 +68,25 @@ is replayed. Its commands are fixed. The only one that changes anything is
 (`reconcile: false`); there is no shell and no command takes free input. Each user
 can send at most 20 commands a minute. It runs in the daemon, with the daemon's view
 of the host (the same as `hearthctl status`), and can read only its own bot token.
+
+### Who can read secrets
+
+- Secrets are encrypted with a data key (AES-GCM). The data key is sealed with
+  `systemd-creds` (TPM2 when present, else the host key) in a root-only directory, and
+  systemd hands it only to the hearthctl service.
+- The encrypted files are in `/var/lib/hearthctl/credentials`, mode 0700, owned by the
+  `hearthctl` user. Other users (including members of the `hearthctl` admin group) can
+  store, list and remove secrets through the daemon but never read them.
+- Controllers get only the secrets their spec names, from the daemon; they are not told
+  where the data key is.
+- The daemon and every controller process are not dumpable (`PR_SET_DUMPABLE=0`): no
+  other process of the same user can ptrace them or read their memory or environment,
+  and they write no core dumps.
+- root can always read everything on a running host; that is true of any secret store.
+
+Known limit: controller processes run as the same `hearthctl` user as the daemon, so a
+compromised controller could still open the data key and the encrypted files. Running
+controllers as a separate user is the next step.
 
 ### Backups
 

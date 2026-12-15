@@ -118,6 +118,7 @@ Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `dele
 | `receivers[].repeatInterval` | `1h` | the same warning is sent again at most this often |
 | `receivers[].minInterval` | `1m` | at most one message per interval; what happens in between is batched into the next one (10s to 1h) |
 | `receivers[].telegram.topicID` | none | in a group with topics, the topic to write in |
+| `receivers[].match.reasons` | `[Rebooted, Started]` | sent whatever their kind: the host booted, hearthctl started (after a boot, an update or a crash, with the downtime) |
 | `receivers[].maxPerHour` | `20` | messages in any hour; past it, events wait and go out together as one digest |
 
 `hearthctl notify "<message>"` (and the MCP tool `notifier_send`) sends a message to
@@ -138,6 +139,23 @@ not replay history. Delivery is at least once: a failed send is retried.
 Answers commands sent to this node's Telegram bot. Runs inside the daemon: one
 long-poll request a minute while idle.
 
+**Set it up with one command** (you rarely edit this spec by hand):
+
+1. In Telegram, create a bot for this node with @BotFather (`/newbot`).
+2. On the node: `hearthctl telegram setup`, and paste the token (or
+   `hearthctl telegram setup --token-stdin < botfather.txt` with BotFather's whole message).
+3. Tap one of the links it prints:
+   - the group link: pick your fleet group (with Topics on). The bot joins as an admin
+     that may only manage topics and the group photo, creates a topic named after the
+     host with a 🖥 icon, gives the group the hearthctl photo if it has none, and posts there;
+   - the private link: the bot lives in your private chat with it.
+
+Whoever taps the link (it carries a one-time code) becomes the only user the bot
+answers. The setup writes `allowedUsers`, `group`, and a Receiver named `telegram` that
+posts this node's alerts in the same place, and sets the bot's photo, description and
+`/` menu. The code works once, for 10 minutes; after 5 wrong codes it stops working; only
+its hash is stored. Run it again to move a node to another chat.
+
 | Key | Default | Notes |
 |---|---|---|
 | `allowedUsers` | required | Telegram user ids allowed to send commands; everyone else is ignored, without a reply |
@@ -145,6 +163,10 @@ long-poll request a minute while idle.
 | `reconcile` | `true` | allow `/reconcile <controller>`; read-only commands and `/check` (a dry run) are always allowed |
 | `group.chatID` | none | the one group to answer in (negative id); private chats with allowed users always work |
 | `group.topicID` | none | this node's topic, in a group with topics: answer there and in General only |
+| `pairing` | none | set by `hearthctl telegram setup` while it waits (a code hash and an expiry) |
+
+The bot leaves any group or channel it is added to other than `group` (a Warning
+event, `LeftChat`, tells you), and without `group` it answers in no group at all.
 
 Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
 `/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/help`.
@@ -157,14 +179,8 @@ won. hearthctl detects that, reports `ConflictingListener` (a Warning, so you ar
 told), and backs off instead of competing. Sending is different: any number of nodes
 can send notifications through one bot.
 
-To talk to the whole fleet, create a bot per node with @BotFather, put them all in
-one Telegram group, and make each one a group admin (or turn its privacy mode off in
-BotFather) so it sees plain commands. `/status` in the group is then answered by every
-node, and `/status@aurora_bot` by one.
-
-**A group with topics scales best.** Turn on Topics in the group and give each node
-a topic, then set `group.topicID` on its bot and `topicID` on its Telegram receiver
-(the topic id is the last number of the topic's link, `t.me/c/<group>/<topic>`):
+**A group with topics scales best**: create one group, turn on Topics, and run
+`hearthctl telegram setup` on each node with the group link. Each node gets its own topic:
 
 - a node's alerts land in its own topic, and nodes never mix;
 - `/status` in a node's topic is answered by that node only;

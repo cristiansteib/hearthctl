@@ -205,8 +205,16 @@ func (m *Manager) Run(ctx context.Context) error {
 	if err := os.MkdirAll(m.opts.Paths.State, 0o700); err != nil {
 		return fmt.Errorf("state dir: %w", err)
 	}
+	var lastAlive time.Time // the status file is written while the daemon runs
+	if fi, err := os.Stat(m.book.path); err == nil {
+		lastAlive = fi.ModTime()
+	}
 	if err := m.book.load(); err != nil {
 		m.log.Warn("ignoring unreadable status file", "err", err)
+	}
+	if !m.opts.DryRun {
+		m.book.events.add(Event{Time: time.Now(), Controller: NotifySource, Kind: EventNormal,
+			Reason: ReasonStarted, Message: startedMessage(m.opts.Version, lastAlive, time.Now())})
 	}
 	for name, r := range m.regs {
 		m.book.core(name, r.Description)
