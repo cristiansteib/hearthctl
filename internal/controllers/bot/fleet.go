@@ -348,8 +348,11 @@ func (c *controller) takeRelayed(ctx context.Context, tc telegram.Client, botNam
 		if ok {
 			in, single = accept(spec, a, m)
 			if !in && implied(a, to, spec.Node) {
-				in, single = true, true
+				in = true
 			}
+			// A ticket for one node is answered by that node only: it
+			// unpins it, which tells the leader it was taken.
+			single = single || to != "all"
 		}
 		if !in || !c.trusted(spec, m, now) || !c.allow(m.From.ID, now) {
 			if err := tc.Delete(ctx, p.Chat.ID, working); err != nil {

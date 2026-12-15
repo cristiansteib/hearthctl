@@ -415,3 +415,26 @@ func TestNodeOfMore(t *testing.T) {
 		}
 	}
 }
+
+// A plain command in General that the leader sends to one node (a reply,
+// /use) is acknowledged: the node unpins the ticket.
+func TestImpliedTicketIsAcknowledged(t *testing.T) {
+	fastRelay(t)
+	c, tg, _, _ := start(t, "role: member\nallowedUsers: [367]\ngroup: {chatID: -100, topicID: 7}")
+	eventually(t, "member listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.botID == 1 && c.d.State == StateListening })
+	tg.pushTopic(me, "supergroup", "/ip", 0, 0)
+	tg.mu.Lock()
+	orig := tg.nextID
+	tg.nextID++
+	id := tg.nextID
+	tg.msgs[id] = map[string]any{"message_id": id, "date": time.Now().Unix(), "text": fmt.Sprintf("🔁 relay #%d topic 0 → pi", orig),
+		"from": map[string]any{"id": 1, "is_bot": true}, "chat": map[string]any{"id": -100, "type": "supergroup"}}
+	tg.pinned = tg.msgs[id]
+	tg.mu.Unlock()
+	eventually(t, "answered and unpinned", func() bool {
+		tg.mu.Lock()
+		unpinned := tg.pinned == nil
+		tg.mu.Unlock()
+		return unpinned && len(tg.replies()) == 1
+	})
+}
