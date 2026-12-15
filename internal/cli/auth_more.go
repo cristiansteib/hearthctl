@@ -16,17 +16,18 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/api"
 	"github.com/cristiansteib/hearthctl/internal/controllers/backup"
 	"github.com/cristiansteib/hearthctl/internal/controllers/notifier"
+	"github.com/cristiansteib/hearthctl/internal/telegram"
 )
 
 // AuthTelegramOutput is `auth telegram --json`.
 type AuthTelegramOutput struct {
-	Provider string          `json:"provider"`
-	Stored   bool            `json:"stored"`
-	Verified bool            `json:"verified"`
-	Bot      string          `json:"bot"`    // @username
-	Secret   string          `json:"secret"` // secret name (not value)
-	Via      string          `json:"via"`
-	Chats    []notifier.Chat `json:"chats"` // recent chats with the bot: their ids go in Receiver spec.telegram.chatID
+	Provider string                `json:"provider"`
+	Stored   bool                  `json:"stored"`
+	Verified bool                  `json:"verified"`
+	Bot      string                `json:"bot"`    // @username
+	Secret   string                `json:"secret"` // secret name (not value)
+	Via      string                `json:"via"`
+	Chats    []telegram.RecentChat `json:"chats"` // recent chats with the bot: their ids go in Receiver spec.telegram.chatID
 }
 
 // AuthGDriveOutput is `auth gdrive --json`.
@@ -95,7 +96,7 @@ while a Receiver names it in botTokenSecretRef.`,
 			if tok == "" || strings.ContainsAny(tok, " \t\r\n/") || !strings.Contains(tok, ":") {
 				return newErr(api.CodeInvalidArgument, "the token looks like 123456789:AA...", "token is empty or malformed")
 			}
-			tc := notifier.TelegramClient{Token: tok}
+			tc := telegram.Client{Token: tok}
 			bot, err := tc.GetMe(ctx)
 			if err != nil {
 				return newErr(api.CodePermissionDenied, "check the token with @BotFather (/token)", "telegram rejected the token: %v", err)
@@ -112,7 +113,7 @@ while a Receiver names it in botTokenSecretRef.`,
 				chats = nil
 			}
 			if chats == nil {
-				chats = []notifier.Chat{}
+				chats = []telegram.RecentChat{}
 			}
 			out := AuthTelegramOutput{Provider: "telegram", Stored: true, Verified: true, Bot: "@" + bot.Username, Secret: secret, Via: creds.via, Chats: chats}
 			return e.p().emit(out, func(w io.Writer) {

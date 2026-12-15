@@ -102,6 +102,12 @@ hearthctl enable notifier
 
 The bot token is stored encrypted, and only the notifier process can read it. Scripts
 can talk to you too, without the token: `some-job || hearthctl notify --warning "some-job failed"`.
+Repeats are held back and bursts become one message, so a flapping disk or a chatty
+script never floods your phone.
+
+And you can talk back: enable the `bot` controller and send `/status`, `/node`, `/ip`
+or `/reconcile ddns` to your node. Only the user ids you list are answered. Give each
+node its own bot, and put them in one group to ask the whole fleet at once.
 
 ## Works with your AI agents
 

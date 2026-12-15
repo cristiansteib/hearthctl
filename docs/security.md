@@ -52,6 +52,17 @@ and the daemon refuses any name their current spec does not reference. A comprom
 notifier cannot read the Cloudflare token, and no controller can write or list secrets.
 Errors are scrubbed so a token in a URL (Telegram puts it in the path) is never logged.
 
+### Chat bot
+
+The bot acts only for the Telegram user ids in `allowedUsers` (Telegram sets the
+sender; it cannot be forged by a chat member). Everyone else gets no reply at all, and
+messages older than 2 minutes are dropped, so nothing queued while a node was offline
+is replayed. Its commands are fixed. The only one that changes anything is
+`/reconcile`, which converges to the configured state and can be turned off
+(`reconcile: false`); there is no shell and no command takes free input. Each user
+can send at most 20 commands a minute. It runs in the daemon, with the daemon's view
+of the host (the same as `hearthctl status`), and can read only its own bot token.
+
 ### Backups
 
 Snapshots are encrypted with [age](https://age-encryption.org) (X25519, ChaCha20-Poly1305)

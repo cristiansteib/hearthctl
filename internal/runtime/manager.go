@@ -362,7 +362,11 @@ func (m *Manager) start(ctx context.Context, reg Registration, cc config.Control
 		return
 	}
 	scope := newSecretScope(m.opts.Secrets, reg)
-	ctrl, err := m.instantiate(log, reg, cc, Deps{Log: log, Status: core, Secrets: scope, StateDir: stateDir, DryRun: dry, Events: m}, scope)
+	deps := Deps{Log: log, Status: core, Secrets: scope, StateDir: stateDir, DryRun: dry, Events: m}
+	if reg.Process == ProcessInDaemon {
+		deps.Daemon = m
+	}
+	ctrl, err := m.instantiate(log, reg, cc, deps, scope)
 	var srcs []Source
 	if err == nil {
 		err = safeCall(log, "sources", func() error { srcs = ctrl.Sources(); return nil })

@@ -55,6 +55,7 @@ needs and sees a short tool list instead of the whole command tree:
 | `node` | `hearthctl mcp serve node` | this host's health conditions (read-only) |
 | `notifier` | `hearthctl mcp serve notifier` | receivers for event notifications |
 | `backup` | `hearthctl mcp serve backup` | encrypted, scheduled backups |
+| `bot` | `hearthctl mcp serve bot` | the Telegram chat bot that answers /status, /ip, ... |
 
 Every controller compiled into the binary gets its own server. `hearthctl mcp list`
 shows them with their tools.

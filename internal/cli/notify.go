@@ -20,7 +20,10 @@ type NotifyOutput struct {
 	Event runtime.Event `json:"event"`
 	// Delivered is true when every receiver sent it (false with --wait 0:
 	// the notifier sends it shortly).
-	Delivered bool                      `json:"delivered"`
+	Delivered bool `json:"delivered"`
+	// Queued is true when a receiver holds it back to avoid flooding (one
+	// message per minInterval, maxPerHour): it goes out at its nextSend.
+	Queued    bool                      `json:"queued"`
 	Receivers []notifier.ReceiverStatus `json:"receivers"`
 }
 
@@ -91,7 +94,7 @@ With - (or no message and a pipe) the message is read from stdin.`,
 				if out.Receivers, err = receiverStatuses(ctx, cl); err != nil {
 					return err
 				}
-				out.Delivered = delivered(before, out.Receivers)
+				out.Delivered, out.Queued = delivered(before, out.Receivers)
 			}
 			if err := e.p().emit(out, func(w io.Writer) {
 				switch {
@@ -99,6 +102,12 @@ With - (or no message and a pipe) the message is read from stdin.`,
 					fmt.Fprintln(w, "notification queued")
 				case out.Delivered:
 					fmt.Fprintf(w, "sent to %d receiver(s)\n", len(out.Receivers))
+				case out.Queued:
+					for _, r := range out.Receivers {
+						if r.NextSend != nil {
+							fmt.Fprintf(w, "%s: queued with other events, goes out at %s (anti-flood)\n", r.Name, r.NextSend.Local().Format(time.TimeOnly))
+						}
+					}
 				default:
 					for _, r := range out.Receivers {
 						if r.LastError != "" {
@@ -109,7 +118,7 @@ With - (or no message and a pipe) the message is read from stdin.`,
 			}); err != nil {
 				return err
 			}
-			if wait > 0 && !out.Delivered {
+			if wait > 0 && !out.Delivered && !out.Queued {
 				return newErr(api.CodeUnavailable, "hearthctl get receivers; the notifier retries on its own", "not delivered to every receiver yet")
 			}
 			return nil
@@ -139,16 +148,22 @@ func receiverStatuses(ctx context.Context, cl api.Client) ([]notifier.ReceiverSt
 	return d.Receivers, nil
 }
 
-// delivered reports whether every receiver sent a message since before.
-func delivered(before, after []notifier.ReceiverStatus) bool {
+// delivered reports whether every receiver sent a message since before,
+// and otherwise whether the rest only hold it back (anti-flood) without error.
+func delivered(before, after []notifier.ReceiverStatus) (all, queued bool) {
 	sent := map[string]int{}
 	for _, r := range before {
 		sent[r.Name] = r.Sent
 	}
+	all, queued = len(after) > 0, len(after) > 0
 	for _, r := range after {
-		if r.Sent <= sent[r.Name] {
-			return false
+		if r.Sent > sent[r.Name] {
+			continue
+		}
+		all = false
+		if r.NextSend == nil || r.LastError != "" {
+			queued = false
 		}
 	}
-	return len(after) > 0
+	return all, queued && !all
 }

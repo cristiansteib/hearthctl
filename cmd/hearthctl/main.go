@@ -5,7 +5,8 @@ import (
 	"os"
 
 	"github.com/cristiansteib/hearthctl/internal/cli"
-	_ "github.com/cristiansteib/hearthctl/internal/controllers/backup"     // registers the backup controller
+	_ "github.com/cristiansteib/hearthctl/internal/controllers/backup"
+	_ "github.com/cristiansteib/hearthctl/internal/controllers/bot"        // registers the bot controller
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/ddns"       // registers the ddns controller
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/node"       // registers the node controller
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/notifier"   // registers the notifier controller

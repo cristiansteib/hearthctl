@@ -88,7 +88,7 @@ func TestObserveAndEvaluate(t *testing.T) {
 	if p := in.Power; p == nil || !p.UnderVoltage || !p.Throttled || !p.UnderVoltageOccurred || p.FrequencyCapped {
 		t.Fatalf("power: %+v", in.Power)
 	}
-	conds := evaluate(in, DefaultSpec())
+	conds := evaluate(in, DefaultSpec(), nil)
 	var on []string
 	for _, c := range conds {
 		if c.Status == "True" {
@@ -168,5 +168,25 @@ func TestSpecValidation(t *testing.T) {
 	}
 	if s := c.(*controller).spec; s.Thresholds.DiskUsedPercent != 80 || s.Thresholds.MemoryAvailablePercent != 10 || s.Interval != time.Minute {
 		t.Fatalf("defaults not kept: %+v", s)
+	}
+}
+
+func TestHysteresis(t *testing.T) {
+	s := DefaultSpec()
+	disk := func(used float64, active map[string]bool) string {
+		in := Info{Memory: Memory{TotalBytes: 100, AvailableBytes: 50}, Filesystems: []Filesystem{{MountPoint: "/", UsedPercent: used}}}
+		for _, c := range evaluate(in, s, active) {
+			if c.Type == CondDiskPressure {
+				return c.Status
+			}
+		}
+		return ""
+	}
+	on := map[string]bool{CondDiskPressure: true}
+	if disk(90, nil) != "True" || disk(89, nil) != "False" {
+		t.Fatal("threshold")
+	}
+	if disk(89, on) != "True" || disk(88.5, on) != "True" || disk(87.9, on) != "False" {
+		t.Fatal("a True condition must clear only 2 points below the threshold")
 	}
 }

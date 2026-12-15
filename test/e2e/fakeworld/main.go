@@ -62,18 +62,21 @@ type world struct {
 	latestCalls int
 	notModified int
 	tgMessages  []map[string]any
+	tgUpdates   []map[string]any
 }
 
 // tgToken is the bot token fakeworld's Telegram accepts.
 const tgToken = "123456:e2e-bot-token"
 
 func newWorld(dir string) *world {
-	return &world{
+	w := &world{
 		ip: "1.2.3.4", ipOverride: map[string]string{}, token: "e2e-token",
 		zones:       []zone{{ID: "zone-example", Name: "example.com", Status: "active"}},
 		records:     []record{{ID: "rec-home", Name: "home.example.com", Type: "A", Content: "9.9.9.9", TTL: 1, ZoneID: "zone-example"}},
 		releasesDir: dir, published: map[string]bool{},
 	}
+	w.tgPush(4242, "hi") // so `auth telegram` lists the chat
+	return w
 }
 
 func main() {
@@ -132,6 +135,12 @@ func (w *world) handler() http.Handler {
 		io.WriteString(rw, "ok\n")
 	})
 	mux.HandleFunc("/tg/", w.handleTG)
+	// POST /_ctl/tg/push?from=ID with a text body: a user writes to the bot.
+	mux.HandleFunc("/_ctl/tg/push", func(rw http.ResponseWriter, r *http.Request) {
+		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+		text, _ := io.ReadAll(r.Body)
+		w.tgPush(from, string(text))
+	})
 	mux.HandleFunc("/_ctl/tg/messages", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -574,7 +583,29 @@ func (w *world) handleTG(rw http.ResponseWriter, r *http.Request) {
 	case "getMe":
 		io.WriteString(rw, `{"ok":true,"result":{"id":123456,"is_bot":true,"username":"e2e_bot"}}`)
 	case "getUpdates":
-		io.WriteString(rw, `{"ok":true,"result":[{"update_id":1,"message":{"chat":{"id":4242,"type":"private","first_name":"Alice"}}}]}`)
+		var q struct {
+			Offset  int64 `json:"offset"`
+			Timeout int   `json:"timeout"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		deadline := time.Now().Add(min(time.Duration(q.Timeout)*time.Second, time.Second))
+		for {
+			w.mu.Lock()
+			var out []map[string]any
+			for _, u := range w.tgUpdates {
+				if u["update_id"].(int64) >= q.Offset {
+					out = append(out, u)
+				}
+			}
+			w.mu.Unlock()
+			if len(out) > 0 || time.Now().After(deadline) {
+				json.NewEncoder(rw).Encode(map[string]any{"ok": true, "result": out})
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	case "setMyCommands":
+		io.WriteString(rw, `{"ok":true,"result":true}`)
 	case "sendMessage":
 		var m map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
@@ -590,4 +621,16 @@ func (w *world) handleTG(rw http.ResponseWriter, r *http.Request) {
 		rw.WriteHeader(http.StatusNotFound)
 		io.WriteString(rw, `{"ok":false,"error_code":404,"description":"Not Found"}`)
 	}
+}
+
+// tgPush queues a message from user from (also the private chat id).
+func (w *world) tgPush(from int64, text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	id := int64(len(w.tgUpdates) + 1)
+	w.tgUpdates = append(w.tgUpdates, map[string]any{"update_id": id, "message": map[string]any{
+		"message_id": id, "date": time.Now().Unix(), "text": text,
+		"from": map[string]any{"id": from, "is_bot": false, "first_name": "Alice"},
+		"chat": map[string]any{"id": from, "type": "private", "first_name": "Alice"},
+	}})
 }

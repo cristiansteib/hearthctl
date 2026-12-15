@@ -116,12 +116,53 @@ Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `dele
 | `receivers[].match.controllers` | all | only events of these controllers |
 | `receivers[].match.noResolved` | `false` | `true`: do not send `Recovered`/`*Resolved` |
 | `receivers[].repeatInterval` | `1h` | the same warning is sent again at most this often |
+| `receivers[].minInterval` | `1m` | at most one message per interval; what happens in between is batched into the next one (10s to 1h) |
+| `receivers[].maxPerHour` | `20` | messages in any hour; past it, events wait and go out together as one digest |
 
 `hearthctl notify "<message>"` (and the MCP tool `notifier_send`) sends a message to
 every receiver, whatever its `match`, never rate-limited.
 
+Telegram is never flooded: repeats of a warning are held for `repeatInterval`, and a
+recovery is sent only for a warning that was sent, once. A burst becomes one message,
+with repeated events folded (`×3`) and the message kept under Telegram's size limit.
+On top of that, node conditions have hysteresis (a True condition clears 2 points
+below the disk threshold, 5 above the memory one, 5 °C below the temperature one), so
+a value hovering at a threshold does not flip.
+
 A recovery is sent only when its warning was. A new receiver starts from now; it does
 not replay history. Delivery is at least once: a failed send is retried.
+
+## bot spec (`controllers.bot.spec`)
+
+Answers commands sent to this node's Telegram bot. Runs inside the daemon: one
+long-poll request a minute while idle.
+
+| Key | Default | Notes |
+|---|---|---|
+| `allowedUsers` | required | Telegram user ids allowed to send commands; everyone else is ignored, without a reply |
+| `botTokenSecretRef` | `telegram-bot-token` | the secret with this node's bot token |
+| `reconcile` | `true` | allow `/reconcile <controller>`; read-only commands and `/check` (a dry run) are always allowed |
+
+Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
+`/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/help`.
+It never runs anything else, and ignores messages older than 2 minutes, such as ones
+sent while the node was offline. Each user can send at most 20 commands a minute.
+
+**One bot per node.** Telegram gives a bot's messages to a single reader. Two hosts
+polling one bot cancel each other (HTTP 409), and a command would reach whichever
+won. hearthctl detects that, reports `ConflictingListener` (a Warning, so you are
+told), and backs off instead of competing. Sending is different: any number of nodes
+can send notifications through one bot.
+
+To talk to the whole fleet, create a bot per node with @BotFather, put them all in
+one Telegram group, and make each one a group admin (or turn its privacy mode off in
+BotFather) so it sees plain commands. `/status` in the group is then answered by every
+node, and `/status@aurora_bot` by one.
+
+```sh
+hearthctl auth telegram --secret telegram-bot-token   # this node's bot; lists your user id
+hearthctl patch ctl bot -p '{"spec":{"enabled":true,"settings":{"allowedUsers":[123456789]}}}'
+```
 
 ## backup spec (`controllers.backup.spec`)
 

@@ -28,7 +28,7 @@ type ControllerSpec struct {
 func init() {
 	RegisterKind(Kind{
 		Name: KindController, Plural: "controllers", ShortNames: []string{"ctl"},
-		Description: "A feature of hearthctl (ddns, selfupdate, node, notifier, backup): on/off, dry-run and its settings",
+		Description: "A feature of hearthctl (ddns, selfupdate, node, notifier, backup, bot): on/off, dry-run and its settings",
 		Columns: []Column{
 			{Name: "Name", JSONPath: ".metadata.name", MinWidth: 12},
 			{Name: "Status", MinWidth: 9,
