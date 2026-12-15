@@ -82,15 +82,20 @@ func (c Client) Call(ctx context.Context, method string, body, out any) error {
 	if err != nil {
 		return err
 	}
+	return c.do(ctx, method, "application/json", bytes.NewReader(b), out)
+}
+
+// do posts one request and decodes the result into out.
+func (c Client) do(ctx context.Context, method, contentType string, body io.Reader, out any) error {
 	bs := c.Base
 	if bs == "" {
 		bs = base()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, bs+"/bot"+c.Token+"/"+method, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, bs+"/bot"+c.Token+"/"+method, body)
 	if err != nil {
 		return &Error{Method: method, Description: "bad request"}
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{Timeout: 20 * time.Second}
@@ -183,7 +188,8 @@ type User struct {
 // Chat is where a message was sent.
 type Chat struct {
 	ID       int64  `json:"id"`
-	Type     string `json:"type"` // private, group, supergroup, channel
+	Type     string `json:"type"`               // private, group, supergroup, channel
+	IsForum  bool   `json:"is_forum,omitempty"` // a group with topics
 	Title    string `json:"title,omitempty"`
 	Username string `json:"username,omitempty"`
 	First    string `json:"first_name,omitempty"`
@@ -206,6 +212,27 @@ type Message struct {
 type Update struct {
 	ID      int64    `json:"update_id"`
 	Message *Message `json:"message"`
+	// MyChatMember: the bot was added to, or removed from, a chat.
+	MyChatMember *MemberUpdate `json:"my_chat_member"`
+}
+
+// MemberUpdate is a change of the bot's membership in a chat.
+type MemberUpdate struct {
+	Chat Chat  `json:"chat"`
+	From *User `json:"from"`
+	New  struct {
+		Status string `json:"status"` // member, administrator, left, kicked, ...
+	} `json:"new_chat_member"`
+}
+
+// Joined says whether the bot is now in the chat.
+func (m MemberUpdate) Joined() bool {
+	return m.New.Status == "member" || m.New.Status == "administrator" || m.New.Status == "restricted"
+}
+
+// LeaveChat makes the bot leave a group or channel.
+func (c Client) LeaveChat(ctx context.Context, chatID int64) error {
+	return c.Call(ctx, "leaveChat", map[string]any{"chat_id": chatID}, nil)
 }
 
 // GetUpdates long-polls for messages after offset (wait: the long-poll time;
@@ -214,7 +241,7 @@ type Update struct {
 func (c Client) GetUpdates(ctx context.Context, offset int64, wait time.Duration) ([]Update, error) {
 	var ups []Update
 	return ups, c.Call(ctx, "getUpdates", map[string]any{
-		"offset": offset, "timeout": int(wait / time.Second), "limit": 20, "allowed_updates": []string{"message"},
+		"offset": offset, "timeout": int(wait / time.Second), "limit": 20, "allowed_updates": []string{"message", "my_chat_member"},
 	}, &ups)
 }
 

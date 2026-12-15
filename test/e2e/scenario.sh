@@ -217,7 +217,22 @@ as_alice "echo piped | hearthctl notify -" >/dev/null || fail "notify stdin"
 wait_for 30 "  notify - reads stdin" bash -c "curl -s $FW/_ctl/tg/messages | grep -q piped"
 tg_reply_has() { curl -s "$FW/_ctl/tg/messages" | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if any(m.get("reply_parameters") and sys.argv[1] in m["text"] for m in d) else 1)' "$1"; }
 tg_replies() { curl -s "$FW/_ctl/tg/messages" | json 'len([m for m in d if m.get("reply_parameters")])'; }
-as_alice "hearthctl patch ctl bot -p '{\"spec\":{\"enabled\":true,\"settings\":{\"allowedUsers\":[4242]}}}'" >/dev/null || fail "enable bot: $(as_alice "hearthctl patch ctl bot -p '{\"spec\":{\"enabled\":true,\"settings\":{\"allowedUsers\":[4242]}}}'" 2>&1)"
+# One command: paste BotFather's message, tap the printed link (here: /start <code> from user 4242).
+printf 'Done! Congratulations on your new bot.\nUse this token to access the HTTP API:\n123456:e2e-bot-token\nKeep your token secure\n' >/tmp/botfather.txt
+chmod 644 /tmp/botfather.txt
+as_alice "hearthctl telegram setup --token-stdin --wait 2m < /tmp/botfather.txt" >/tmp/setup.out 2>&1 &
+setup_pid=$!
+wait_for 120 "telegram setup prints the pairing link" grep -q 'start=' /tmp/setup.out
+code=$(grep -oE '/pair [0-9]{6}' /tmp/setup.out | head -1 | cut -d' ' -f2)
+grep -q "https://t.me/e2e_bot?startgroup=$code&admin=manage_topics+change_info" /tmp/setup.out && ok "  group link asks only for topic and group-info rights" || fail "setup output: $(cat /tmp/setup.out)"
+curl -fs -X POST --data-binary "/start 000000" "$FW/_ctl/tg/push?from=999" >/dev/null   # a stranger guessing
+curl -fs -X POST --data-binary "/start $code" "$FW/_ctl/tg/push?from=4242" >/dev/null
+wait "$setup_pid" && grep -q 'paired: @e2e_bot answers only you (user 4242)' /tmp/setup.out && ok "telegram setup paired the owner" || fail "setup: $(cat /tmp/setup.out)"
+[ "$(hearthctl get ctl bot -o json | json 'd["spec"]["settings"].get("allowedUsers"), d["spec"]["settings"].get("pairing")')" = "[4242] None" ] && ok "  owner written, pairing closed (only the code's hash was stored)" || fail "bot spec: $(hearthctl get ctl bot -o json)"
+[ "$(hearthctl get receiver telegram -o json | json 'd["spec"]["telegram"]["chatID"]')" = 4242 ] && ok "  alerts receiver created for the chat" || fail "receiver telegram"
+[ "$(curl -s $FW/_ctl/tg/calls | json '"setMyProfilePhoto" in d and "setMyDescription" in d')" = True ] && ok "  bot profile (photo, description, menu) set" || fail "profile calls: $(curl -s $FW/_ctl/tg/calls)"
+tg_reply_has "is paired" && ok "  the bot confirmed in the chat" || fail "no pairing reply"
+grep -q "$code" /etc/hearthctl/config.yaml && fail "pairing code stored in clear" || ok "  the code itself never touched the config"
 wait_for 30 "bot listening (in the daemon)" bash -c "[ \"\$(hearthctl get ctl bot -o jsonpath='{.status.phase}')\" = Ready ]"
 curl -fs -X POST --data-binary /status "$FW/_ctl/tg/push?from=4242" >/dev/null
 wait_for 20 "/status answered over Telegram" tg_reply_has "ddns ·"

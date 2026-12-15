@@ -2,7 +2,10 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +31,8 @@ type fakeTelegram struct {
 	commands int
 	conflict bool
 	nextID   int64
+	left     []any // leaveChat chat ids
+	calls    []string
 }
 
 func (f *fakeTelegram) push(from int64, chatType, text string, age time.Duration) {
@@ -41,7 +46,10 @@ func (f *fakeTelegram) pushTopic(from int64, chatType, text string, age time.Dur
 	f.nextID++
 	chat := map[string]any{"id": 42, "type": chatType}
 	if chatType != "private" {
-		chat["id"] = -100
+		chat["id"], chat["is_forum"] = -100, true
+	}
+	if chatType == "stranger" {
+		chat["id"], chat["type"] = -555, "supergroup"
 	}
 	msg := map[string]any{
 		"message_id": f.nextID, "date": time.Now().Add(-age).Unix(), "text": text,
@@ -74,7 +82,26 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, method)
 	switch method {
+	case "leaveChat":
+		f.left = append(f.left, body["chat_id"])
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	case "getChatMember":
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"status":"administrator","can_manage_topics":true,"can_change_info":true}}`))
+	case "getForumTopicIconStickers":
+		_, _ = w.Write([]byte(`{"ok":true,"result":[{"emoji":"🖥","custom_emoji_id":"5350"}]}`))
+	case "createForumTopic":
+		if body["name"] != "pi" || body["icon_custom_emoji_id"] != "5350" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"bad topic"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_thread_id":77,"name":"pi"}}`))
+	case "getChat":
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}`))
+	case "setChatPhoto":
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	case "getMe":
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"username":"pi_bot"}}`))
 	case "setMyCommands":
@@ -209,7 +236,7 @@ func start(t *testing.T, spec string) (*controller, *fakeTelegram, *fakeDaemon, 
 const me = 367
 
 func TestCommandsForAllowedUsersOnly(t *testing.T) {
-	c, tg, d, _ := start(t, "allowedUsers: [367]")
+	c, tg, d, _ := start(t, "allowedUsers: [367]\ngroup: {chatID: -100}")
 	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
 	if tg.commands != 1 {
 		t.Fatalf("menu registered %d times", tg.commands)
@@ -370,11 +397,112 @@ func TestInScope(t *testing.T) {
 		{g, msg(-100, "supergroup", 0), false, true},
 		{g, msg(-100, "supergroup", 9), false, false},
 		{g, msg(-100, "supergroup", 9), true, true},
-		{nil, msg(-300, "group", 0), false, true},
+		{nil, msg(-300, "group", 0), false, false}, // no group configured: none
 		{&Group{ChatID: -100}, msg(-100, "supergroup", 9), false, true},
 	} {
 		if got := inScope(tc.g, tc.m, tc.named); got != tc.want {
 			t.Errorf("inScope(%+v, chat %d topic %d, named %v) = %v", tc.g, tc.m.Chat.ID, tc.m.TopicID, tc.named, got)
 		}
+	}
+}
+
+func TestLeavesGroupsItWasNotSetUpFor(t *testing.T) {
+	c, tg, _, ms := start(t, "allowedUsers: [367]\ngroup: {chatID: -100}")
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
+	tg.push(me, "stranger", "/status", 0) // even the owner, in a group it was not set up for
+	eventually(t, "left", func() bool { tg.mu.Lock(); defer tg.mu.Unlock(); return len(tg.left) == 1 })
+	tg.mu.Lock()
+	if tg.left[0] != float64(-555) || len(tg.sent) != 0 {
+		t.Fatalf("left %v, sent %v", tg.left, tg.sent)
+	}
+	tg.mu.Unlock()
+	var warned bool
+	for _, e := range ms.Events() {
+		warned = warned || e.Reason == "LeftChat"
+	}
+	if !warned {
+		t.Fatal("no LeftChat warning")
+	}
+}
+
+func pairingSpec(code string, d time.Duration) string {
+	sum := sha256.Sum256([]byte(code))
+	return fmt.Sprintf("pairing: {codeHash: %s, expires: %q}", hex.EncodeToString(sum[:]), time.Now().Add(d).UTC().Format(time.RFC3339))
+}
+
+func TestPairingInAForumCreatesTheTopic(t *testing.T) {
+	c, tg, _, _ := start(t, pairingSpec("123456", time.Minute)) // no allowed users yet
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
+	tg.push(999, "private", "/status", 0)                         // nobody is allowed yet
+	tg.pushTopic(999, "supergroup", "/start@pi_bot 000000", 0, 0) // wrong code: no reply
+	tg.pushTopic(me, "supergroup", "/start@pi_bot 123456", 0, 0)  // the setup link, from General
+	eventually(t, "paired", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.Paired != nil })
+	c.mu.Lock()
+	p := *c.d.Paired
+	c.mu.Unlock()
+	if p.User != me || p.ChatID != -100 || p.TopicID != 77 || p.ChatType != "supergroup" {
+		t.Fatalf("paired %+v", p)
+	}
+	eventually(t, "welcome", func() bool { return len(tg.replies()) == 1 })
+	tg.mu.Lock()
+	welcome := tg.sent[0]
+	calls := strings.Join(tg.calls, ",")
+	tg.mu.Unlock()
+	if welcome["message_thread_id"] != float64(77) || !strings.Contains(welcome["text"].(string), "paired") {
+		t.Fatalf("welcome %v", welcome)
+	}
+	if !strings.Contains(calls, "createForumTopic") || !strings.Contains(calls, "setChatPhoto") {
+		t.Fatalf("calls %s", calls)
+	}
+	if len(tg.left) != 0 {
+		t.Fatal("left the group while pairing")
+	}
+	c.mu.Lock()
+	ignored := c.d.Ignored
+	c.mu.Unlock()
+	if ignored != 2 {
+		t.Fatalf("ignored %d", ignored)
+	}
+	// The same code never works twice.
+	tg.pushTopic(me, "supergroup", "/pair 123456", 0, 77)
+	time.Sleep(100 * time.Millisecond)
+	if len(tg.replies()) != 1 {
+		t.Fatal("paired twice")
+	}
+}
+
+func TestPairingLocksAfterWrongCodes(t *testing.T) {
+	c, tg, _, ms := start(t, pairingSpec("123456", time.Minute))
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
+	for i := range maxPairFailures {
+		tg.push(999, "private", fmt.Sprintf("/pair %06d", i), 0)
+	}
+	tg.push(me, "private", "/pair 123456", 0) // right, but too late
+	eventually(t, "locked", func() bool {
+		for _, e := range ms.Events() {
+			if e.Reason == "PairingLocked" {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.d.Paired != nil || len(tg.replies()) != 0 {
+		t.Fatal("paired after the code was locked")
+	}
+}
+
+func TestExpiredPairingDoesNothing(t *testing.T) {
+	c, tg, _, _ := start(t, "allowedUsers: [1]\n"+pairingSpec("123456", -time.Minute))
+	eventually(t, "listening", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.d.State == StateListening })
+	tg.push(me, "private", "/pair 123456", 0)
+	tg.pushTopic(me, "stranger", "/start 123456", 0, 0) // and no group can keep it
+	eventually(t, "left", func() bool { tg.mu.Lock(); defer tg.mu.Unlock(); return len(tg.left) == 1 })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.d.Paired != nil || len(tg.replies()) != 0 {
+		t.Fatal("an expired pairing worked")
 	}
 }

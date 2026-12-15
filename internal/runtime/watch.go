@@ -155,3 +155,20 @@ func (m *Manager) Notify(kind EventKind, message string) (Event, error) {
 	m.log.Info("notification", "kind", kind, "bytes", len(message))
 	return e, nil
 }
+
+// ReasonStarted is the daemon's Normal event when it starts (after a boot,
+// an update or a crash): receivers send it by default.
+const ReasonStarted = "Started"
+
+// startedMessage says which version started and, when known, how long the
+// daemon was down.
+func startedMessage(version string, lastAlive, now time.Time) string {
+	if version == "" {
+		version = "dev"
+	}
+	msg := "hearthctl " + version + " started"
+	if !lastAlive.IsZero() && now.Sub(lastAlive) > time.Minute {
+		msg += fmt.Sprintf(" (down about %s, since %s)", now.Sub(lastAlive).Round(time.Minute), lastAlive.Local().Format("2006-01-02 15:04"))
+	}
+	return msg
+}

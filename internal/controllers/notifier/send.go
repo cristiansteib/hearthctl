@@ -105,6 +105,8 @@ func telegramEntry(host string, e runtime.Event, n int, stamp bool) string {
 				icon = "⚠️"
 			case e.Reason == "Rebooted":
 				icon = "🔄"
+			case e.Reason == runtime.ReasonStarted:
+				icon = "🟢"
 			case !isRecovery(e):
 				icon = "ℹ️"
 			}
