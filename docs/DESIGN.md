@@ -444,7 +444,8 @@ No database. Three kinds of files, each with one format and one write path:
 
 **State files (JSONC).** `status.jsonc` (daemon), `ddns/cache.jsonc` and
 `selfupdate/state.jsonc` (controller state dirs), `update/request.jsonc` (daemon →
-root), `/var/lib/hearthctl-update/{result.jsonc,bad-versions.jsonc}` and
+root: a version to install, or `refreshUnits` once the running version has settled and
+finds the installed systemd units older than its own), `/var/lib/hearthctl-update/{result.jsonc,bad-versions.jsonc}` and
 `private/pending.jsonc` (root). Each starts with `//` lines saying what it is and that
 hearthctl rewrites it, then indented JSON. Readers accept `//` and `/* */` comments
 and trailing commas (`jsonc.Strip`, string- and escape-aware), so a human can annotate

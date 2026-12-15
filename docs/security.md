@@ -110,8 +110,11 @@ and later, which restrict unprivileged user namespaces through AppArmor,
 `hearthctl install` adds a profile (`/etc/apparmor.d/hearthctl`) that allows them for
 hearthctl only.
 
-After updating from an older version, run `sudo hearthctl install` once: self-update
-replaces the binary, not the service unit.
+Updates need no manual step. A few minutes after a self-update, the new daemon sees
+that the installed units differ from the ones its binary carries and asks root for a
+refresh through the same update request. The root updater then rewrites the units and
+the AppArmor profile in a transient unit (`hearthctl-refresh-units`), reloads systemd
+and restarts the daemon.
 
 ### Backups
 

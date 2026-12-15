@@ -57,6 +57,10 @@ const (
 type Request struct {
 	Version     string    `json:"version"`
 	RequestedAt time.Time `json:"requestedAt"`
+	// RefreshUnits asks root to rewrite the systemd units (and the AppArmor
+	// profile) from the installed binary, which carries newer ones than the
+	// updater that installed it knew about. Version is then the running one.
+	RefreshUnits bool `json:"refreshUnits,omitempty"`
 }
 
 // Result is the outcome of the last install attempt.

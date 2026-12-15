@@ -315,3 +315,46 @@ func TestRegistered(t *testing.T) {
 		t.Fatal("not registered")
 	}
 }
+
+func TestUnitRefreshRequestedAfterSettling(t *testing.T) {
+	e := setup(t, "v1.2.0", DefaultSpec(), false)
+	units := t.TempDir()
+	e.c.opts.unitDir = units
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	e.c.opts.now = func() time.Time { return now }
+	e.c.started = now
+
+	// Units match (or are not installed): nothing to ask.
+	e.reconcile(t)
+	if _, err := e.dir.ReadRequest(); err == nil {
+		t.Fatal("request without stale units")
+	}
+	os.WriteFile(filepath.Join(units, "hearthctl.service"), []byte("[Service]\nold\n"), 0o644)
+
+	// Stale, but the daemon just started (an update may be in its stability window).
+	res := e.reconcile(t)
+	if _, err := e.dir.ReadRequest(); err == nil {
+		t.Fatal("requested before settling")
+	}
+	if res.RequeueAfter != unitSettle {
+		t.Fatalf("requeue %v, want %v", res.RequeueAfter, unitSettle)
+	}
+
+	now = now.Add(unitSettle)
+	e.reconcile(t)
+	r, err := e.dir.ReadRequest()
+	if err != nil || !r.RefreshUnits || r.Version != "v1.2.0" || e.st.count(ReasonUnitsRefreshRequested) != 1 {
+		t.Fatalf("request %+v %v events=%d", r, err, e.st.count(ReasonUnitsRefreshRequested))
+	}
+	// Not asked again while the request is fresh; again once it is stale.
+	now = now.Add(time.Minute)
+	e.reconcile(t)
+	if e.st.count(ReasonUnitsRefreshRequested) != 1 {
+		t.Fatal("asked again")
+	}
+	now = now.Add(staleRequestAge)
+	e.reconcile(t)
+	if e.st.count(ReasonUnitsRefreshRequested) != 2 {
+		t.Fatal("stale refresh request not renewed")
+	}
+}

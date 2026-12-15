@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,23 @@ func TestSelfUpdateRefusals(t *testing.T) {
 	}
 	if _, err := ud.ReadRequest(); err == nil {
 		t.Fatal("request file not removed")
+	}
+
+	// A unit refresh request runs the refresh (not an install), even for the
+	// running version, and is consumed.
+	refreshed := 0
+	ru := selfUpdateRefreshUnits
+	t.Cleanup(func() { selfUpdateRefreshUnits = ru })
+	selfUpdateRefreshUnits = func(context.Context) error { refreshed++; return nil }
+	ud.WriteRequest(update.Request{Version: "v1.1.0", RefreshUnits: true})
+	o = SelfUpdateOutput{}
+	r = execVersion(t, "v1.1.0", "self-update", "--from-request", "--json")
+	r.decode(t, &o)
+	if r.code != 0 || o.Updated || refreshed != 1 || o.Message != "service units refreshed" {
+		t.Fatalf("refresh request: %+v refreshed=%d", r, refreshed)
+	}
+	if _, err := ud.ReadRequest(); err == nil {
+		t.Fatal("refresh request not removed")
 	}
 }
 

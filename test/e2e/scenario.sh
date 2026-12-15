@@ -252,7 +252,7 @@ if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)"
   # This test host's kernel restricts user namespaces and the container has no AppArmor tools:
   # the daemon must say so (a Warning, sent to receivers) and run controllers anyway.
   hearthctl get events -o json | grep -q '"NotIsolated"' && ok "isolation unavailable on this test host: NotIsolated warning recorded" || fail "no NotIsolated warning"
-  hearthctl get events -o json | grep -q 'sudo hearthctl install' && ok "  ...with the fix in the message" || fail "NotIsolated without a hint"
+  hearthctl get events -o json | grep -q 'user namespaces' && ok "  ...saying what it needs" || fail "NotIsolated without a hint"
 else
   grep -q '/var/lib/hearthctl/credentials .* - tmpfs hearthctl-hidden' /proc/$cpid/mountinfo \
     && ok "controller process: secrets directory covered by an empty mount" || fail "no hiding mount: $(journalctl -u hearthctl --no-pager | grep -iE "isolat|sandbox" | tail -3)"
@@ -262,6 +262,16 @@ else
   hearthctl get events -o json | grep -q '"NotIsolated"' && fail "NotIsolated warning recorded" || ok "  ...and no NotIsolated warning"
 fi
 wait_for 30 "controller memory still reported (its own PSS)" bash -c "[ \"\$(hearthctl get ctl ddns -o jsonpath='{.status.process.memoryBytes}')\" -gt 0 ]"
+
+# Units refreshed by self-update (no `sudo hearthctl install` after an update): the updater runs
+# `install --refresh-units` in a transient unit; a stale unit is rewritten and the daemon restarted.
+pid0=$(systemctl show -p MainPID --value hearthctl)
+echo "# stale" >> /etc/systemd/system/hearthctl.service
+systemd-run --wait --collect --quiet --unit=hearthctl-refresh-units -- /usr/local/bin/hearthctl install --refresh-units >/dev/null \
+  && ! grep -q '^# stale' /etc/systemd/system/hearthctl.service && ok "refresh-units rewrites a stale unit" || fail "unit not refreshed"
+wait_for 30 "  ...and restarts the daemon" bash -c "p=\$(systemctl show -p MainPID --value hearthctl); [ \"\$p\" != 0 ] && [ \"\$p\" != $pid0 ] && hearthctl status >/dev/null 2>&1"
+pid1=$(systemctl show -p MainPID --value hearthctl)
+hearthctl install --refresh-units >/dev/null 2>&1; [ "$(systemctl show -p MainPID --value hearthctl)" = "$pid1" ] && ok "  ...and is a no-op when units are current" || fail "restarted with current units"
 as_alice "hearthctl disable bot" >/dev/null
 
 chown hearthctl:hearthctl /var/backups/hearthctl
