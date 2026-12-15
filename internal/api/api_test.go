@@ -424,3 +424,25 @@ func TestWatchStreamsChanges(t *testing.T) {
 		t.Fatalf("got %v, want %s", got, want)
 	}
 }
+
+func (f *fakeBackend) Notify(kind runtime.EventKind, message string) (runtime.Event, error) {
+	if message == "" {
+		return runtime.Event{}, runtime.ErrInvalidNotification
+	}
+	return runtime.Event{Controller: runtime.NotifySource, Kind: kind, Reason: runtime.ReasonNotification, Message: message}, nil
+}
+
+func TestNotify(t *testing.T) {
+	c, _ := serve(t, &fakeBackend{})
+	n, ok := c.(Notifier)
+	if !ok {
+		t.Fatal("client is not a Notifier")
+	}
+	e, err := n.Notify(context.Background(), "", "hello")
+	if err != nil || e.Kind != runtime.EventNormal || e.Message != "hello" {
+		t.Fatalf("%+v %v", e, err)
+	}
+	if _, err := n.Notify(context.Background(), runtime.EventWarning, ""); err == nil || err.(*Error).Code != CodeInvalidArgument {
+		t.Fatalf("empty message: %v", err)
+	}
+}

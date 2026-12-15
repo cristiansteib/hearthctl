@@ -113,6 +113,11 @@ func (c *client) Watch(ctx context.Context, f func(runtime.Change) error) error 
 
 var _ Watcher = (*client)(nil)
 
+func (c *client) Notify(ctx context.Context, kind runtime.EventKind, message string) (runtime.Event, error) {
+	var out runtime.Event
+	return out, c.do(ctx, http.MethodPost, PathEvents, NotifyRequest{Kind: kind, Message: message}, &out)
+}
+
 func (c *client) Reload(ctx context.Context) (Health, error) {
 	var h Health
 	return h, c.do(ctx, http.MethodPost, PathReload, nil, &h)

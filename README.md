@@ -100,7 +100,8 @@ EOF
 hearthctl enable notifier
 ```
 
-The bot token is stored encrypted, and only the notifier process can read it.
+The bot token is stored encrypted, and only the notifier process can read it. Scripts
+can talk to you too, without the token: `some-job || hearthctl notify --warning "some-job failed"`.
 
 ## Works with your AI agents
 

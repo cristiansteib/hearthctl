@@ -235,3 +235,8 @@ func matchAny(patterns []string, s string) bool {
 func isRecovery(e runtime.Event) bool {
 	return e.Kind == runtime.EventNormal && (e.Reason == "Recovered" || strings.HasSuffix(e.Reason, "Resolved"))
 }
+
+// isNotification reports a message sent with `hearthctl notify`.
+func isNotification(e runtime.Event) bool {
+	return e.Controller == runtime.NotifySource && e.Reason == runtime.ReasonNotification
+}

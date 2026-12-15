@@ -223,10 +223,12 @@ func (c *controller) pick(r Receiver, rs *receiverState, evs []runtime.Event) ([
 		if e.Controller == Name || matchAny(m.ExcludeReasons, e.Reason) {
 			continue // never its own events (no loops)
 		}
-		if len(m.Controllers) > 0 && !matchAny(m.Controllers, e.Controller) {
+		note := isNotification(e)
+		if !note && len(m.Controllers) > 0 && !matchAny(m.Controllers, e.Controller) {
 			continue
 		}
 		switch {
+		case note: // `hearthctl notify`: every receiver, every time
 		case isRecovery(e) && !m.NoResolved && rs.Open[e.Controller]:
 		case matchAny(m.Reasons, e.Reason):
 		case matchAny(m.Kinds, string(e.Kind)):
@@ -234,7 +236,7 @@ func (c *controller) pick(r Receiver, rs *receiverState, evs []runtime.Event) ([
 			continue
 		}
 		key := e.Controller + "/" + e.Reason
-		if last, ok := rs.LastSent[key]; ok && e.Time.Sub(last) < r.RepeatInterval && !isRecovery(e) {
+		if last, ok := rs.LastSent[key]; ok && e.Time.Sub(last) < r.RepeatInterval && !isRecovery(e) && !note {
 			continue
 		}
 		out = append(out, e)

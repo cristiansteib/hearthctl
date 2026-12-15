@@ -178,6 +178,14 @@ func telegramText(host string, evs []runtime.Event) string {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
+		if isNotification(e) {
+			icon := "💬"
+			if e.Kind == runtime.EventWarning {
+				icon = "⚠️"
+			}
+			fmt.Fprintf(&b, "%s <b>%s</b>\n%s", icon, html.EscapeString(host), html.EscapeString(truncate(e.Message, runtime.MaxNotificationBytes)))
+			continue
+		}
 		icon := "✅"
 		switch {
 		case e.Kind == runtime.EventWarning:

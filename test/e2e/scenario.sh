@@ -210,6 +210,9 @@ as_alice "hearthctl reconcile ctl/notifier --wait 30s" >/dev/null || true
 [ "$(curl -s $FW/_ctl/tg/messages | json 'len(d)')" = "$n" ] && ok "  no repeat within repeatInterval" || fail "warning repeated"
 as_alice "hearthctl patch ctl node -p '{\"spec\":{\"settings\":{\"thresholds\":{\"diskUsedPercent\":99.99}}}}'" >/dev/null || fail "patch node back"
 wait_for 40 "DiskPressureResolved delivered" bash -c "curl -s $FW/_ctl/tg/messages | grep -q DiskPressureResolved"
+nt=$(as_alice "hearthctl notify --json 'hello <from> e2e'") && [ "$(echo "$nt" | json 'd["delivered"]')" = True ] && ok "hearthctl notify delivered (no token needed)" || fail "notify: $nt"
+[ "$(curl -s $FW/_ctl/tg/messages | json 'any(m["text"].endswith("hello &lt;from&gt; e2e") for m in d)')" = True ] && ok "  message escaped for Telegram" || fail "notify text: $(curl -s $FW/_ctl/tg/messages)"
+as_alice "echo piped | hearthctl notify -" >/dev/null && curl -s $FW/_ctl/tg/messages | grep -q piped && ok "  notify - reads stdin" || fail "notify stdin"
 
 chown hearthctl:hearthctl /var/backups/hearthctl
 printf 'apiVersion: hearthctl/v1\nkind: Backup\nmetadata: {name: config}\nspec:\n  paths: [/etc/hearthctl]\n  destination: {local: {path: /var/backups/hearthctl}}\n  encryption: {recipients: [%s]}\n  retention: {keepLast: 1}\n' "$AGE_RECIPIENT" >/tmp/backup.yaml

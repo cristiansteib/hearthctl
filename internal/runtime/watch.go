@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -123,4 +126,32 @@ func (m *Manager) watchSource(name string, kinds []string, enqueue func(Request)
 			}
 		}
 	})
+}
+
+// Notifications: messages from people and scripts (`hearthctl notify`) are
+// events of the source NotifySource with reason ReasonNotification. The
+// notifier sends every one to every receiver, never rate-limited.
+const (
+	NotifySource       = "hearthctl"
+	ReasonNotification = "Notification"
+	// MaxNotificationBytes bounds a notification message.
+	MaxNotificationBytes = 3500
+)
+
+// ErrInvalidNotification is a notification with a bad kind or message.
+var ErrInvalidNotification = errors.New("invalid notification")
+
+// Notify records a notification event (it wakes the controllers that watch
+// events, the notifier among them) and returns it.
+func (m *Manager) Notify(kind EventKind, message string) (Event, error) {
+	if kind != EventNormal && kind != EventWarning {
+		return Event{}, fmt.Errorf("%w: kind must be Normal or Warning", ErrInvalidNotification)
+	}
+	if strings.TrimSpace(message) == "" || len(message) > MaxNotificationBytes {
+		return Event{}, fmt.Errorf("%w: the message must be 1 to %d bytes", ErrInvalidNotification, MaxNotificationBytes)
+	}
+	e := Event{Time: time.Now(), Controller: NotifySource, Kind: kind, Reason: ReasonNotification, Message: message}
+	m.book.events.add(e)
+	m.log.Info("notification", "kind", kind, "bytes", len(message))
+	return e, nil
 }

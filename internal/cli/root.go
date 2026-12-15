@@ -211,7 +211,7 @@ func newRoot(e *cliEnv) *cobra.Command {
 		// kubectl-style resource verbs
 		newGetCmd(e), newDescribeCmd(e), newCreateCmd(e), newApplyCmd(e), newPatchCmd(e), newEditCmd(e),
 		newDeleteCmd(e), newAPIResourcesCmd(e),
-		newToggleCmd(e, true), newToggleCmd(e, false), newReconcileCmd(e), newCheckCmd(e), newLogsCmd(e),
+		newToggleCmd(e, true), newToggleCmd(e, false), newReconcileCmd(e), newCheckCmd(e), newLogsCmd(e), newNotifyCmd(e),
 		// host and tooling
 		newStatusCmd(e), newAuthCmd(e), newConfigCmd(e), newTUICmd(e),
 		newInstallCmd(e), newUninstallCmd(e), newSelfUpdateCmd(e),

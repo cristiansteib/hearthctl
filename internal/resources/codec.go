@@ -2,6 +2,7 @@ package resources
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -241,6 +242,16 @@ func EncodeYAML(w io.Writer, objs ...Object) error {
 	enc.SetIndent(2)
 	for _, o := range objs {
 		o.SpecJSON = nil
+		// A status may be a Go struct with only json tags: render it under
+		// its JSON names (yaml would lowercase the field names).
+		if o.Status != nil {
+			if js, err := json.Marshal(o.Status); err == nil {
+				var v any
+				if json.Unmarshal(js, &v) == nil {
+					o.Status = v
+				}
+			}
+		}
 		if err := enc.Encode(o); err != nil {
 			return err
 		}
