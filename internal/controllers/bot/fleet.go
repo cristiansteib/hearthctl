@@ -32,6 +32,13 @@ import (
 // original message ("👀 <node>…"), and Telegram's copy of what it answers
 // (reply_to_message: the real sender, date, text and topic) is what it
 // checks and acts on; when that fails the check, it deletes its answer.
+//
+// Talking to one node: besides cmd@node, a reply to a node's message goes
+// to that node, and "/use <node>" in General sends plain commands there
+// until "/use all". That target is not in the message, so the leader names
+// it in a ticket; a member follows a ticket's target only for a command
+// with no address of its own, and never for reboot (which must name its
+// node in the text, or be sent in the node's topic).
 
 var (
 	// memberPoll: how often a member reads the group's pinned message.
@@ -170,6 +177,9 @@ type relayJob struct {
 	m      *telegram.Message
 	target string // a node name, "" for a topic's node, or "all"
 	single bool
+	// implied: the target comes from a reply or /use, not the text; it is
+	// always passed on as a ticket that names it.
+	implied bool
 }
 
 // relayLoop passes commands on one at a time: a group has one pinned
@@ -195,7 +205,7 @@ var ticketRe = regexp.MustCompile(`^🔁 relay #(\d+) topic (\d+) → ([a-z0-9._
 func (c *controller) relay(ctx context.Context, j relayJob) {
 	chat, topic := j.m.Chat.ID, topicOf(j.m)
 	pin := j.m.ID
-	if topic != 0 {
+	if topic != 0 || j.implied {
 		to := j.target
 		switch {
 		case !j.single:
@@ -337,6 +347,9 @@ func (c *controller) takeRelayed(ctx context.Context, tc telegram.Client, botNam
 		in, single := false, false
 		if ok {
 			in, single = accept(spec, a, m)
+			if !in && implied(a, to, spec.Node) {
+				in, single = true, true
+			}
 		}
 		if !in || !c.trusted(spec, m, now) || !c.allow(m.From.ID, now) {
 			if err := tc.Delete(ctx, p.Chat.ID, working); err != nil {
@@ -604,4 +617,71 @@ func readJSONC(dir, name string, v any) error {
 		return fs.ErrNotExist
 	}
 	return err
+}
+
+// implied says whether a member follows a ticket's target: only for a
+// command that names no node itself, and never for reboot.
+func implied(a address, to, node string) bool {
+	return to == node && a.node == "" && a.cmd != "reboot"
+}
+
+// nodeOf reads which node wrote a message the bot sent: replies start with
+// the node's name, alerts with an icon and the name ("⚠️ pi · node · …").
+// "" when it is not a node's message.
+func nodeOf(m *telegram.Message, botID int64) string {
+	if m == nil || m.From == nil || m.From.ID != botID {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(m.Text), "\n")
+	f := strings.Fields(line)
+	isNode := func(w string) bool { return nodeRe.MatchString(w) && w != "all" }
+	word := func(w string) bool { r := w[0]; return r < 0x80 } // ASCII: a word, not an icon
+	switch {
+	case len(f) == 0:
+	case isNode(f[0]) && (len(f) == 1 || !word(f[1])): // "pi", "pi ⏳ working…"
+		return f[0]
+	case !word(f[0]) && len(f) >= 2 && isNode(strings.TrimSuffix(f[1], "…")) && (len(f) == 2 || f[2] == "·"): // "⚠️ pi · node", "👀 pi…"
+		return strings.TrimSuffix(f[1], "…")
+	}
+	return ""
+}
+
+// target picks the node an unaddressed command in the group is for: the
+// node whose message it replies to, else the /use choice (General only).
+// "" when neither applies.
+func (c *controller) target(m *telegram.Message) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := nodeOf(m.ReplyTo, c.botID); n != "" {
+		return n
+	}
+	if !m.IsTopic && m.From != nil {
+		return c.using[m.From.ID]
+	}
+	return ""
+}
+
+// use handles "/use <node>" and "/use all" (or "/close"): where plain
+// commands in General go, for this user.
+func (c *controller) use(ctx context.Context, tc telegram.Client, m *telegram.Message, a address) {
+	n := strings.ToLower(strings.TrimSpace(a.arg))
+	if a.cmd == "close" {
+		n = "all"
+	}
+	if n != "all" && !nodeRe.MatchString(n) {
+		c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "Usage: <code>/use &lt;node&gt;</code> to talk to one node in General, <code>/use all</code> to talk to every node again.")
+		return
+	}
+	c.mu.Lock()
+	if n == "all" {
+		delete(c.using, m.From.ID)
+	} else {
+		c.using[m.From.ID] = n
+	}
+	c.mu.Unlock()
+	if n == "all" {
+		c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "👥 Plain commands in General go to every node again.")
+		return
+	}
+	c.say(ctx, tc, m.Chat.ID, topicOf(m), m.ID, "🎯 Plain commands in General now go to <b>"+html.EscapeString(n)+"</b> only. <code>/use all</code> to stop.")
 }

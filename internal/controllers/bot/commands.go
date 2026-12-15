@@ -25,6 +25,7 @@ var menu = []telegram.Command{
 	{Command: "reconcile", Description: "Run a controller now: /reconcile ddns"},
 	{Command: "check", Description: "Dry run of a controller: /check ddns"},
 	{Command: "reboot", Description: "Reboot the node of this topic (or reboot@node)"},
+	{Command: "use", Description: "Talk to one node in General: /use <node> (/use all to stop)"},
 	{Command: "help", Description: "What I can do"},
 }
 
@@ -82,8 +83,13 @@ func (s session) help() string {
 		}
 		fmt.Fprintf(&b, "%s · %s\n", s.cmd(c.Command), html.EscapeString(c.Description))
 	}
-	b.WriteString("\nIn the fleet group: <code>status@" + html.EscapeString(s.host) + "</code> for this node, <code>status@all</code> for every node, " +
-		"<code>c:reboot@" + html.EscapeString(s.host) + "</code> to reboot it. A plain command in a node's topic goes to that node; in General, to all.")
+	h := html.EscapeString(s.host)
+	b.WriteString("\n<b>Talk to one node</b> (in the fleet group):\n" +
+		"• write in its topic: <code>/status</code>\n" +
+		"• reply to one of its messages: <code>/status</code>\n" +
+		"• name it: <code>status@" + h + "</code>, <code>c:reboot@" + h + "</code>\n" +
+		"• <code>/use " + h + "</code>: plain commands in General go to it, until <code>/use all</code>\n" +
+		"<b>Talk to every node</b>: <code>status@all</code>, or a plain command in General.")
 	return b.String()
 }
 
