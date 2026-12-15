@@ -273,3 +273,41 @@ func TestTicketsForCommandsSentInTopics(t *testing.T) {
 		t.Fatal("a forged ticket asked for a reboot")
 	}
 }
+
+// A restart (an update, a unit refresh) must not answer a command that is
+// still pinned a second time.
+func TestAnsweredRelaysSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	a := New(runtime.Deps{StateDir: dir}).(*controller)
+	if !a.firstTime(42, now) || a.firstTime(42, now) {
+		t.Fatal("first time")
+	}
+	b := New(runtime.Deps{StateDir: dir}).(*controller)
+	b.loadTaken()
+	if b.firstTime(42, now) {
+		t.Fatal("answered again after a restart")
+	}
+	if !b.firstTime(43, now) {
+		t.Fatal("a new message refused")
+	}
+}
+
+// Becoming a member ends the leader's long poll at once.
+func TestRoleChangeEndsThePoll(t *testing.T) {
+	c := New(runtime.Deps{}).(*controller)
+	if err := c.Configure(decoder("allowedUsers: [1]\ngroup: {chatID: -100}")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	c.mu.Lock()
+	c.stopPoll = stop
+	c.mu.Unlock()
+	if err := c.Configure(decoder("role: member\nallowedUsers: [1]\ngroup: {chatID: -100}")); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the poll goes on")
+	}
+}

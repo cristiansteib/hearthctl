@@ -120,6 +120,9 @@ type controller struct {
 	botID        int64
 	// taken: relayed commands a member has answered (by message id).
 	taken map[int64]time.Time
+	// stopPoll ends the leader's current long poll (a role change takes
+	// effect at once, not after up to 50s).
+	stopPoll context.CancelFunc
 }
 
 // New builds the bot. No I/O happens here.
@@ -155,8 +158,12 @@ func (c *controller) Configure(decode func(any) error) error {
 		return err
 	}
 	c.mu.Lock()
+	old := c.spec.Role
 	c.spec = s.withDefaults()
 	c.d.Node, c.d.Role = c.spec.Node, c.spec.Role
+	if c.spec.Role != old && c.stopPoll != nil {
+		c.stopPoll()
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -310,10 +317,19 @@ func (c *controller) leaderLoop(ctx context.Context, jobs chan<- relayJob) {
 			c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
 			c.backFromReboot(ctx, tc)
 		}
-		ups, err := tc.GetUpdates(ctx, offset, pollWait)
+		pctx, stop := context.WithCancel(ctx)
+		c.mu.Lock()
+		c.stopPoll = stop
+		c.mu.Unlock()
+		ups, err := tc.GetUpdates(pctx, offset, pollWait)
+		reconfigured := pctx.Err() != nil
+		stop()
 		if err != nil {
 			if ctx.Err() != nil {
 				break
+			}
+			if reconfigured {
+				continue // the loop checks the role again
 			}
 			if telegram.IsUnauthorized(err) {
 				lastTok = "" // re-verify after the backoff

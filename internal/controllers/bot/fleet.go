@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,7 +62,7 @@ func (a address) broadcast(m *telegram.Message) bool {
 // commands are the words a message without a slash may start with
 // (status@node2, c:reboot@node2): anything else is just chat.
 var commands = map[string]bool{"status": true, "node": true, "ip": true, "events": true, "reconcile": true,
-	"check": true, "help": true, "reboot": true}
+	"check": true, "help": true, "menu": true, "reboot": true}
 
 // parseFleet reads a command: "/status", "/status@<bot>", "/status@node2",
 // "status@node2", "c:reboot@node2", "status@all", "/reconcile_ddns".
@@ -98,6 +99,9 @@ func parseFleet(text, botName string) (address, bool) {
 		if x, ok := strings.CutPrefix(a.cmd, p); ok && a.arg == "" {
 			a.cmd, a.arg = strings.TrimSuffix(p, "_"), x
 		}
+	}
+	if a.cmd == "menu" {
+		a.cmd = "help"
 	}
 	if a.cmd == "" || !a.slash && !commands[a.cmd] {
 		return address{}, false
@@ -262,6 +266,7 @@ func (c *controller) memberLoop(ctx context.Context) {
 		last    int64
 		backoff = 5 * time.Second
 	)
+	c.loadTaken()
 	t := time.NewTicker(memberPoll)
 	defer t.Stop()
 	for ctx.Err() == nil {
@@ -390,6 +395,9 @@ func (c *controller) original(ctx context.Context, tc telegram.Client, spec Spec
 
 // firstTime records a relayed message, and says whether it is new: a
 // member answers each command once, however long it stays pinned.
+//
+// The ids are kept in takenFile, so that a restart (an update, a unit
+// refresh) does not answer a command that is still pinned again.
 func (c *controller) firstTime(id int64, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -402,7 +410,32 @@ func (c *controller) firstTime(id int64, now time.Time) bool {
 		return false
 	}
 	c.taken[id] = now
+	if c.deps.StateDir != "" {
+		if err := writeJSONC(c.deps.StateDir, takenFile, "hearthctl bot: relayed messages this node has answered (message id: when).", c.taken); err != nil {
+			c.deps.Log.Warn("bot: save answered relays", "err", err)
+		}
+	}
 	return true
+}
+
+// takenFile keeps the relayed messages a member answered.
+const takenFile = "relayed.jsonc"
+
+// loadTaken reads takenFile (once, when the member starts).
+func (c *controller) loadTaken() {
+	if c.deps.StateDir == "" {
+		return
+	}
+	var t map[int64]time.Time
+	if err := readJSONC(c.deps.StateDir, takenFile, &t); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			c.deps.Log.Warn("bot: read answered relays", "err", err)
+		}
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maps.Copy(c.taken, t)
 }
 
 // slow commands get a "working" reply first, edited with the result.

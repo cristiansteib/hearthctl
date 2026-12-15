@@ -272,7 +272,7 @@ events, trigger, check). One bot serves the fleet; nodes never talk to each othe
   for all, it keeps the pin 12s. Then it unpins and deletes the ticket.
 - **Member** (`role: member`): polls `getChat` every 3s. A pinned command is checked
   like the leader's (sender in `allowedUsers`, under 2 minutes old, rate limit, each
-  message id once). A ticket is only a pointer that any token holder could write, so
+  message id once; the ids are kept in `relayed.jsonc`, so a restart does not answer a command that is still pinned again). A ticket is only a pointer that any token holder could write, so
   the member replies to the message it names ("👀 <node>…") and checks
   `reply_to_message` from Telegram's answer (real sender, date, text) instead; when
   that fails it deletes its reply.
