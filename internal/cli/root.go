@@ -33,10 +33,13 @@ var cloudflareBaseURL string
 
 // cliEnv holds per-invocation state (streams and global flags).
 type cliEnv struct {
-	in      io.Reader
-	out     io.Writer
-	err     io.Writer
-	version string
+	// sandboxHide: directories controller processes are isolated from (set
+	// by the daemon when the host supports it).
+	sandboxHide []string
+	in          io.Reader
+	out         io.Writer
+	err         io.Writer
+	version     string
 
 	jsonOut    bool
 	configFlag string

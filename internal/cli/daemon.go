@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -99,9 +100,22 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 	} else {
 		clear(k)
 	}
+	// Controller processes are isolated from the data key and the secrets
+	// files when the host allows it (see sandbox_linux.go).
+	var isolation string
+	if hide := hiddenFromControllers(paths.Secrets); len(hide) > 0 {
+		if err := e.probeSandbox(ctx, hide); err != nil {
+			isolation = "controller processes are not isolated from the data key: " + err.Error() +
+				" (run `sudo hearthctl install` to update the service unit; it needs user namespaces)"
+			log.Warn("controller isolation unavailable", "err", err)
+		} else {
+			e.sandboxHide = hide
+			log.Info("controller processes isolated", "hidden", hide)
+		}
+	}
 	mgr := runtime.NewManager(runtime.ManagerOptions{
 		Paths: paths, Secrets: store, Log: log, DryRun: dry, Version: e.version,
-		LogLevel: lv, Spawn: e.spawnController,
+		LogLevel: lv, Spawn: e.spawnController, StartProcess: startSandboxed, StartupWarning: isolation,
 	})
 	srv := api.NewServer(paths.Socket, mgr, e.version, log)
 
@@ -169,7 +183,13 @@ func (e *cliEnv) spawnController(name string) *execpkg.Cmd {
 	if e.configFlag != "" {
 		args = append([]string{"--config", e.configFlag}, args...)
 	}
+	for _, d := range e.sandboxHide {
+		args = append(args, "--"+sandboxHideFlag+"="+d)
+	}
 	cmd := execpkg.Command(exe, args...)
+	if len(e.sandboxHide) > 0 {
+		cmd.SysProcAttr = sandboxAttr()
+	}
 	cmd.Args[0] = "hearthctl" // ps shows `hearthctl controller-host <name>`, not /proc/self/exe
 	cmd.Stderr = e.err
 	// The process asks the daemon for the secrets its spec refers to; it
@@ -179,12 +199,29 @@ func (e *cliEnv) spawnController(name string) *execpkg.Cmd {
 }
 
 func newControllerHostCmd(e *cliEnv) *cobra.Command {
+	var hide []string
+	var sandboxed string
+	var probe bool
 	cmd := &cobra.Command{
 		Use:    "controller-host NAME",
 		Short:  "Run one controller for the daemon (started by the daemon, never by hand)",
 		Args:   cobra.ExactArgs(1),
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(hide) > 0 {
+				return enterSandbox(hide) // re-executes itself; returns only on error
+			}
+			if sandboxed != "" {
+				if err := checkSandboxed(strings.Split(sandboxed, ":")); err != nil {
+					return err
+				}
+			}
+			if probe {
+				if sandboxed == "" {
+					return errors.New("not isolated")
+				}
+				return nil
+			}
 			// The daemon ends this process by closing stdin (or the kernel
 			// kills it when the daemon dies). systemd's stop signal reaches the
 			// whole cgroup; ignoring it lets the daemon stop controllers in order.
@@ -202,7 +239,60 @@ func newControllerHostCmd(e *cliEnv) *cobra.Command {
 			return runtime.ServeHost(context.Background(), runtime.HostOptions{In: os.Stdin, Out: out, Log: e.err})
 		},
 	}
+	cmd.Flags().StringArrayVar(&hide, sandboxHideFlag, nil, "directory to hide from the controller (set by the daemon)")
+	cmd.Flags().StringVar(&sandboxed, sandboxedFlag, "", "set on the isolated process (by the sandbox)")
+	cmd.Flags().BoolVar(&probe, "sandbox-probe", false, "only check that isolation works")
+	for _, f := range []string{sandboxHideFlag, sandboxedFlag, "sandbox-probe"} {
+		_ = cmd.Flags().MarkHidden(f)
+	}
 	return annotate(cmd, "no", false, "")
+}
+
+// hiddenFromControllers lists what controller processes must not see: the
+// directory systemd hands the data key in, and the encrypted secrets.
+func hiddenFromControllers(secretsDir string) []string {
+	var out []string
+	for _, d := range []string{os.Getenv("CREDENTIALS_DIRECTORY"), secretsDir} {
+		if d == "" {
+			continue
+		}
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// probeSandbox starts one isolated process that checks itself and exits.
+func (e *cliEnv) probeSandbox(ctx context.Context, hide []string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	args := []string{"controller-host", "--sandbox-probe"}
+	for _, d := range hide {
+		args = append(args, "--"+sandboxHideFlag+"="+d)
+	}
+	cmd := execpkg.CommandContext(ctx, "/proc/self/exe", append(args, "probe")...)
+	cmd.Args[0] = "hearthctl"
+	cmd.SysProcAttr = sandboxAttr()
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "CREDENTIALS_DIRECTORY=") })
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := startSandboxed(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
+	out := buf.Bytes()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if i := strings.LastIndex(msg, "\n"); i >= 0 {
+			msg = msg[i+1:]
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
 }
 
 // waitDaemonUp waits until the manager has loaded config and the API socket accepts connections.

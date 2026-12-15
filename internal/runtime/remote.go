@@ -77,6 +77,7 @@ type wireMsg struct {
 	Kind         EventKind       `json:"kind,omitempty"`
 	Reason       string          `json:"reason,omitempty"`
 	Message      string          `json:"message,omitempty"`
+	PSS          uint64          `json:"pss,omitempty"` // memory
 }
 
 const (
@@ -96,6 +97,9 @@ const (
 	opGetSecret = "getSecret"
 	opGetEvents = "getEvents"
 	opAnswer    = "answer"
+	// opMemory: the child's own PSS (the daemon cannot read it: controller
+	// processes are not dumpable).
+	opMemory = "memory"
 )
 
 // remoteError is a reconcile error reported by a child process.
@@ -199,12 +203,14 @@ var (
 
 // remoteController is the in-daemon proxy of a controller process.
 type remoteController struct {
-	reg    Registration
-	deps   Deps
-	spawn  SpawnFunc
-	level  func() string
-	sample time.Duration
-	grace  time.Duration
+	reg   Registration
+	deps  Deps
+	spawn SpawnFunc
+	// startProcess starts a spawned process (nil: cmd.Start).
+	startProcess func(*exec.Cmd) error
+	level        func() string
+	sample       time.Duration
+	grace        time.Duration
 
 	stats procstat.Tracker
 	// idle > 0 makes the process on demand: it ends after idle without a
@@ -436,7 +442,11 @@ func (r *remoteController) start() (*child, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	startProc := (*exec.Cmd).Start
+	if r.startProcess != nil {
+		startProc = r.startProcess
+	}
+	if err := startProc(cmd); err != nil {
 		return nil, fmt.Errorf("start controller process: %w", err)
 	}
 	c := &child{cmd: cmd, in: in, enc: json.NewEncoder(in), done: make(chan struct{}), waiting: map[uint64]chan wireMsg{}}
@@ -524,6 +534,8 @@ func (r *remoteController) handle(c *child, m wireMsg) {
 		}
 	case opGetSecret, opGetEvents:
 		go func() { _ = c.send(r.answer(m)) }()
+	case opMemory:
+		r.stats.ReportPSS(c.cmd.Process.Pid, m.PSS)
 	}
 }
 

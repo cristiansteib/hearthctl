@@ -39,9 +39,12 @@ StateDirectoryMode=0750
 
 # Hardening.
 NoNewPrivileges=yes
-# No capabilities at all: ddns only needs files it owns, outbound HTTPS and
-# unprivileged netlink multicast. Revisit when backups need broader read access.
-CapabilityBoundingSet=
+# The daemon holds no capability (it is not root, has no ambient set, and
+# NoNewPrivileges keeps exec from granting any). The bounding set only lets
+# a controller process, root of nothing but its own user namespace, cover
+# the data key and the secrets with an empty mount; it then drops even these
+# and re-executes itself (see "Controller isolation" in docs/security.md).
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETPCAP
 AmbientCapabilities=
 # Whole filesystem read-only, except the paths listed below and the systemd-managed directories.
 ProtectSystem=strict
@@ -62,8 +65,9 @@ ProtectClock=yes
 ProtectHostname=yes
 # Unix socket for the CLI, IPv4/IPv6 for Cloudflare and IP sources, netlink for address changes.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-# No new namespaces (no containers or sandboxes spawned by the daemon).
-RestrictNamespaces=yes
+# Only user and mount namespaces: each controller process gets its own, to
+# be isolated from the data key. No network, PID, IPC or other namespaces.
+RestrictNamespaces=user mnt
 # No realtime scheduling.
 RestrictRealtime=yes
 # Locks the execution domain (no personality() tricks).

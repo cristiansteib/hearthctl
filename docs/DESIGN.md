@@ -243,6 +243,18 @@ at most one message per `minInterval` (a burst waits, `RequeueAfter`, and goes o
 one message); at most `maxPerHour`, past which events wait and become one digest. A
 message folds repeats (`×N`) and stays under 4096 characters.
 
+## Controller isolation
+
+Out-of-process controllers are spawned with `CLONE_NEWUSER|CLONE_NEWNS`, with one uid
+and gid mapped (the daemon's) to root inside. The daemon is dumpable only while it
+starts one, so that it can write the uid_map. `controller-host --sandbox-hide=<dir>`
+mounts an empty read-only tmpfs over each directory, drops the bounding set and
+re-executes with `--sandboxed`, which checks that no capability is left and that the
+directories are empty. Mounts inherited by any namespace it could create next are
+locked. A controller reports its own PSS (`memory` messages), since the daemon cannot
+read the smaps of a process that is not dumpable. At startup the daemon probes this
+once and records a `NotIsolated` Warning when it fails.
+
 ## bot controller
 
 In the daemon (`Deps.Daemon`, the `DaemonAPI` subset of the manager: statuses,

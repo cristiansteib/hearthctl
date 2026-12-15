@@ -160,6 +160,10 @@ func (m *Manager) Notify(kind EventKind, message string) (Event, error) {
 // an update or a crash): receivers send it by default.
 const ReasonStarted = "Started"
 
+// ReasonNotIsolated warns that controller processes could not be isolated
+// from the data key at start.
+const ReasonNotIsolated = "NotIsolated"
+
 // startedMessage says which version started and, when known, how long the
 // daemon was down.
 func startedMessage(version string, lastAlive, now time.Time) string {

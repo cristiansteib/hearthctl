@@ -84,9 +84,34 @@ of the host (the same as `hearthctl status`), and can read only its own bot toke
   and they write no core dumps.
 - root can always read everything on a running host; that is true of any secret store.
 
-Known limit: controller processes run as the same `hearthctl` user as the daemon, so a
-compromised controller could still open the data key and the encrypted files. Running
-controllers as a separate user is the next step.
+#### Controller isolation
+
+Controller processes run as the daemon's user, so they are isolated from what only
+the daemon should open:
+
+1. Each controller process starts in a user and mount namespace of its own. These are
+   unprivileged: the namespace's root is the `hearthctl` user and nothing more.
+2. It covers the data key directory (`$CREDENTIALS_DIRECTORY`) and
+   `/var/lib/hearthctl/credentials` with an empty, read-only tmpfs.
+3. It drops every capability, including the bounding set, and re-executes itself.
+4. It checks that it holds no capability and sees no file there, or it refuses to run.
+
+From then on it cannot see the files, cannot undo the mount, and cannot trace the
+daemon or another controller. The only secrets it can get are the ones its spec names,
+which the daemon hands over.
+
+The daemon checks that this works when it starts. If it doesn't (an old service unit,
+or a kernel without unprivileged user namespaces), controllers still run, and a
+`NotIsolated` Warning (sent to your receivers) says what to fix. The service unit
+allows only user and mount namespaces (`RestrictNamespaces=user mnt`). Its capability
+bounding set (`CAP_SYS_ADMIN CAP_SETPCAP`) is usable only inside a controller's own
+namespace, and only until it drops them; the daemon itself holds none. On Ubuntu 23.10
+and later, which restrict unprivileged user namespaces through AppArmor,
+`hearthctl install` adds a profile (`/etc/apparmor.d/hearthctl`) that allows them for
+hearthctl only.
+
+After updating from an older version, run `sudo hearthctl install` once: self-update
+replaces the binary, not the service unit.
 
 ### Backups
 
