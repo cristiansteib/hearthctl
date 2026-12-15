@@ -150,7 +150,10 @@ func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.
 		c.deps.Status.SetCondition(runtime.Condition{Type: runtime.ConditionReady, Status: runtime.ConditionFalse, Reason: "ObserveFailed", Message: err.Error()})
 		return runtime.Result{}, fmt.Errorf("observe host: %w", err)
 	}
-	conds := evaluate(info, spec)
+	if c.st == nil {
+		c.st = c.loadState()
+	}
+	conds := evaluate(info, spec, c.st.Active)
 	d := Details{Info: info, Ready: true, Conditions: conds, ObservedAt: c.obs.now().UTC()}
 	for _, nc := range conds {
 		if nc.Status == "True" {
@@ -177,8 +180,28 @@ func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.
 }
 
 // evaluate turns observations into the node conditions.
-func evaluate(in Info, s Spec) []NodeCondition {
+// Hysteresis: a True condition clears only past these margins, so a value
+// hovering at its threshold does not flip (and send messages) every minute.
+const (
+	memoryClearMargin = 5.0 // points of available memory
+	diskClearMargin   = 2.0 // points of used space
+	tempClearMargin   = 5.0 // °C
+)
+
+// evaluate computes the node conditions; active holds the ones True at the
+// previous observation (for hysteresis).
+func evaluate(in Info, s Spec, active map[string]bool) []NodeCondition {
 	out := make([]NodeCondition, 0, len(problemTypes))
+	th := s.Thresholds
+	if active[CondMemoryPressure] {
+		th.MemoryAvailablePercent += memoryClearMargin
+	}
+	if active[CondDiskPressure] {
+		th.DiskUsedPercent -= diskClearMargin
+	}
+	if active[CondThermalPressure] {
+		th.TemperatureCelsius -= tempClearMargin
+	}
 	set := func(typ string, on bool, reason, msg string) {
 		nc := NodeCondition{Type: typ, Status: "False"}
 		if on {
@@ -191,21 +214,21 @@ func evaluate(in Info, s Spec) []NodeCondition {
 	if in.Memory.TotalBytes > 0 {
 		avail = 100 * float64(in.Memory.AvailableBytes) / float64(in.Memory.TotalBytes)
 	}
-	set(CondMemoryPressure, avail < s.Thresholds.MemoryAvailablePercent, "LowMemory",
+	set(CondMemoryPressure, avail < th.MemoryAvailablePercent, "LowMemory",
 		fmt.Sprintf("only %.0f%% of memory available (threshold %g%%)", avail, s.Thresholds.MemoryAvailablePercent))
 
 	var full []string
 	for _, f := range in.Filesystems {
-		if f.UsedPercent >= s.Thresholds.DiskUsedPercent {
+		if f.UsedPercent >= th.DiskUsedPercent {
 			full = append(full, fmt.Sprintf("%s is %.0f%% full", f.MountPoint, f.UsedPercent))
-		} else if f.InodesPercent >= s.Thresholds.DiskUsedPercent {
+		} else if f.InodesPercent >= th.DiskUsedPercent {
 			full = append(full, fmt.Sprintf("%s has used %.0f%% of its inodes", f.MountPoint, f.InodesPercent))
 		}
 	}
 	set(CondDiskPressure, len(full) > 0, "DiskFull", strings.Join(full, ", ")+fmt.Sprintf(" (threshold %g%%)", s.Thresholds.DiskUsedPercent))
 
 	var hot []string
-	if t := in.TemperatureCelsius; t != nil && *t >= s.Thresholds.TemperatureCelsius {
+	if t := in.TemperatureCelsius; t != nil && *t >= th.TemperatureCelsius {
 		hot = append(hot, fmt.Sprintf("%.0f°C (threshold %g°C)", *t, s.Thresholds.TemperatureCelsius))
 	}
 	if p := in.Power; p != nil && (p.Throttled || p.FrequencyCapped) {

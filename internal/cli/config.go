@@ -78,6 +78,17 @@ controllers:
       #   telegram: {chatID: "<chat id>"}   # token: secret telegram-bot-token
       #   match: {kinds: [Warning], reasons: [Rebooted]}
 
+  # bot answers Telegram commands (/status, /node, /ip, /events, /reconcile
+  # ddns, /check ddns) from the users listed, and ignores everyone else. A bot
+  # has one reader of its messages, so give each node its own bot (and put
+  # them in one group to talk to the whole fleet). Runs inside the daemon.
+  bot:
+    enabled: false
+    spec:
+      allowedUsers: []   # your Telegram user id (hearthctl auth telegram lists it)
+      # botTokenSecretRef: telegram-bot-token
+      # reconcile: true  # allow /reconcile
+
   # backup makes encrypted (age), compressed snapshots on a schedule and keeps
   # a restic-like retention. Destinations: a local path, S3-compatible storage
   # or Google Drive (hearthctl auth gdrive). Restore with:

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/cristiansteib/hearthctl/internal/columns"
+	_ "github.com/cristiansteib/hearthctl/internal/controllers/bot"
 	_ "github.com/cristiansteib/hearthctl/internal/controllers/node"
 	"github.com/cristiansteib/hearthctl/internal/resources"
 )

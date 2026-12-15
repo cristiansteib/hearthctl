@@ -73,7 +73,7 @@ func TestResourceVerbs(t *testing.T) {
 		t.Fatalf("round trip: %+v", r)
 	}
 	ctl := exec(t, "", "get", "controllers", "-o", "yaml")
-	if r = exec(t, ctl.out, "apply", "-f", "-"); r.code != 0 || strings.Count(r.out, "unchanged") != 5 {
+	if r = exec(t, ctl.out, "apply", "-f", "-"); r.code != 0 || strings.Count(r.out, "unchanged") != 6 {
 		t.Fatalf("controllers round trip: %+v", r)
 	}
 	if after, _ := os.ReadFile(cfg); string(after) != string(before) {

@@ -30,6 +30,10 @@ const (
 	DefaultTelegramSecret = "telegram-bot-token"
 
 	DefaultRepeatInterval = time.Hour
+	// DefaultMinInterval batches what happens within a minute into one message.
+	DefaultMinInterval = time.Minute
+	// DefaultMaxPerHour caps the messages a receiver gets in an hour.
+	DefaultMaxPerHour = 20
 	// maxPerMessage bounds the events listed in one message.
 	maxPerMessage = 15
 )
@@ -54,6 +58,12 @@ type ReceiverSpec struct {
 	// RepeatInterval: an event with the same controller and reason as one
 	// sent less than this ago is not sent again (default 1h).
 	RepeatInterval time.Duration `yaml:"repeatInterval,omitempty" json:"repeatInterval,omitempty"`
+	// MinInterval: at most one message per this interval; what happens in
+	// between goes into the next message (default 1m, minimum 10s).
+	MinInterval time.Duration `yaml:"minInterval,omitempty" json:"minInterval,omitempty"`
+	// MaxPerHour caps the messages in any hour (default 20); past it, events
+	// wait and are sent together as one digest.
+	MaxPerHour int `yaml:"maxPerHour,omitempty" json:"maxPerHour,omitempty"`
 }
 
 // Telegram sends with a bot (create one with @BotFather).
@@ -113,6 +123,12 @@ func (r ReceiverSpec) withDefaults() ReceiverSpec {
 	if r.RepeatInterval == 0 {
 		r.RepeatInterval = DefaultRepeatInterval
 	}
+	if r.MinInterval == 0 {
+		r.MinInterval = DefaultMinInterval
+	}
+	if r.MaxPerHour == 0 {
+		r.MaxPerHour = DefaultMaxPerHour
+	}
 	if r.Telegram != nil && r.Telegram.BotTokenSecretRef == "" {
 		t := *r.Telegram
 		t.BotTokenSecretRef = DefaultTelegramSecret
@@ -169,6 +185,12 @@ func (r ReceiverSpec) Validate() error {
 	}
 	if r.RepeatInterval < 0 {
 		errs = append(errs, errors.New("repeatInterval must not be negative"))
+	}
+	if r.MinInterval != 0 && (r.MinInterval < 10*time.Second || r.MinInterval > time.Hour) {
+		errs = append(errs, errors.New("minInterval must be between 10s and 1h"))
+	}
+	if r.MaxPerHour < 0 || r.MaxPerHour > 300 {
+		errs = append(errs, errors.New("maxPerHour must be between 1 and 300"))
 	}
 	return errors.Join(errs...)
 }
@@ -229,6 +251,19 @@ func matchAny(patterns []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// openKey identifies a warning that a recovery can close.
+func openKey(e runtime.Event) string { return e.Controller + "/" + e.Reason }
+
+// closes reports whether recovery e closes the open warning key: Recovered
+// closes every warning of its controller, <X>Resolved closes <X>.
+func closes(e runtime.Event, key string) bool {
+	if e.Reason == "Recovered" {
+		return strings.HasPrefix(key, e.Controller+"/")
+	}
+	x, ok := strings.CutSuffix(e.Reason, "Resolved")
+	return ok && key == e.Controller+"/"+x
 }
 
 // isRecovery reports the Normal events that close a warning.

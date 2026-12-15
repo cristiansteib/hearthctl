@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/cristiansteib/hearthctl/internal/runtime"
 	"github.com/cristiansteib/hearthctl/internal/safefs"
 	"github.com/cristiansteib/hearthctl/internal/secrets"
+	"github.com/cristiansteib/hearthctl/internal/telegram"
 )
 
 func init() {
@@ -51,9 +54,12 @@ type receiverState struct {
 	Cursor time.Time `json:"cursor"`
 	// LastSent maps controller/reason to when it was last sent (RepeatInterval).
 	LastSent map[string]time.Time `json:"lastSent,omitempty"`
-	// Open lists controllers with a warning sent and no recovery yet.
+	// Open lists the warnings (controller/reason) sent and not recovered yet.
 	Open map[string]bool `json:"open,omitempty"`
-	Sent int             `json:"sent"`
+	// Recent holds when the messages of the last hour were sent
+	// (minInterval, maxPerHour).
+	Recent []time.Time `json:"recent,omitempty"`
+	Sent   int         `json:"sent"`
 }
 
 type state struct {
@@ -62,12 +68,14 @@ type state struct {
 
 // ReceiverStatus is one receiver's observed state (the Receiver object's status).
 type ReceiverStatus struct {
-	Name      string     `json:"name"`
-	Type      string     `json:"type"`
-	Ready     bool       `json:"ready"`
-	Sent      int        `json:"sent"`
-	LastSent  *time.Time `json:"lastSent,omitempty"`
-	Pending   int        `json:"pending,omitempty"`
+	Name     string     `json:"name"`
+	Type     string     `json:"type"`
+	Ready    bool       `json:"ready"`
+	Sent     int        `json:"sent"`
+	LastSent *time.Time `json:"lastSent,omitempty"`
+	Pending  int        `json:"pending,omitempty"`
+	// NextSend is when the pending events go out (batching, hourly cap).
+	NextSend  *time.Time `json:"nextSend,omitempty"`
 	LastError string     `json:"lastError,omitempty"`
 }
 
@@ -159,10 +167,14 @@ func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.
 
 	details := Details{Receivers: []ReceiverStatus{}}
 	var errs []error
+	var requeue time.Duration
 	for _, r := range spec.Receivers {
 		rs := st.Receivers[r.Name]
-		rst, ch, err := c.deliver(ctx, r, rs, evs)
+		rst, ch, wait, err := c.deliver(ctx, r, rs, evs)
 		changed = changed || ch
+		if wait > 0 && (requeue == 0 || wait < requeue) {
+			requeue = wait
+		}
 		details.Receivers = append(details.Receivers, rst)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("receiver %s: %w", r.Name, err))
@@ -185,7 +197,7 @@ func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.
 		ready.Reason, ready.Message = "DryRun", "dry run: events are matched but not sent"
 	}
 	c.deps.Status.SetCondition(ready)
-	return runtime.Result{}, retryable(err)
+	return runtime.Result{RequeueAfter: requeue}, retryable(err)
 }
 
 func hasReceiver(s Spec, name string) bool {
@@ -202,9 +214,9 @@ func retryable(err error) error {
 	if err == nil {
 		return nil
 	}
-	var se *sendError
-	if errors.As(err, &se) && se.retryAfter > 0 {
-		return &sendError{msg: err.Error(), retryAfter: se.retryAfter}
+	var ra interface{ RetryAfter() time.Duration }
+	if errors.As(err, &ra) && ra.RetryAfter() > 0 {
+		return &sendError{msg: err.Error(), retryAfter: ra.RetryAfter()}
 	}
 	return err
 }
@@ -215,6 +227,10 @@ func (c *controller) pick(r Receiver, rs *receiverState, evs []runtime.Event) ([
 	m := r.Match
 	cursor := rs.Cursor
 	var out []runtime.Event
+	open := maps.Clone(rs.Open)
+	if open == nil {
+		open = map[string]bool{}
+	}
 	for _, e := range evs {
 		if !e.Time.After(rs.Cursor) {
 			continue
@@ -229,7 +245,7 @@ func (c *controller) pick(r Receiver, rs *receiverState, evs []runtime.Event) ([
 		}
 		switch {
 		case note: // `hearthctl notify`: every receiver, every time
-		case isRecovery(e) && !m.NoResolved && rs.Open[e.Controller]:
+		case isRecovery(e) && !m.NoResolved && closeOpen(open, e):
 		case matchAny(m.Reasons, e.Reason):
 		case matchAny(m.Kinds, string(e.Kind)):
 		default:
@@ -239,9 +255,38 @@ func (c *controller) pick(r Receiver, rs *receiverState, evs []runtime.Event) ([
 		if last, ok := rs.LastSent[key]; ok && e.Time.Sub(last) < r.RepeatInterval && !isRecovery(e) && !note {
 			continue
 		}
+		if e.Kind == runtime.EventWarning && !note {
+			open[openKey(e)] = true
+		}
 		out = append(out, e)
 	}
 	return out, cursor
+}
+
+// closeOpen closes the open warnings recovery e ends; it reports whether
+// there was one (a recovery is sent only when its warning was).
+func closeOpen(open map[string]bool, e runtime.Event) bool {
+	found := false
+	for k := range open {
+		if closes(e, k) {
+			delete(open, k)
+			found = true
+		}
+	}
+	return found
+}
+
+// throttle returns how long rs must wait before its next message.
+func throttle(r Receiver, rs *receiverState, now time.Time) time.Duration {
+	rs.Recent = slices.DeleteFunc(rs.Recent, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
+	var wait time.Duration
+	if n := len(rs.Recent); n > 0 {
+		wait = rs.Recent[n-1].Add(r.MinInterval).Sub(now)
+	}
+	if len(rs.Recent) >= r.MaxPerHour {
+		wait = max(wait, rs.Recent[len(rs.Recent)-r.MaxPerHour].Add(time.Hour).Sub(now))
+	}
+	return max(wait, 0)
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -251,8 +296,10 @@ func maxTime(a, b time.Time) time.Time {
 	return a
 }
 
-// deliver sends what r has pending; on success it advances the cursor.
-func (c *controller) deliver(ctx context.Context, r Receiver, rs *receiverState, evs []runtime.Event) (ReceiverStatus, bool, error) {
+// deliver sends what r has pending as one message, unless the receiver must
+// wait (batching, hourly cap): then it returns how long. On success it
+// advances the cursor.
+func (c *controller) deliver(ctx context.Context, r Receiver, rs *receiverState, evs []runtime.Event) (ReceiverStatus, bool, time.Duration, error) {
 	st := ReceiverStatus{Name: r.Name, Type: "webhook", Sent: rs.Sent}
 	if r.Telegram != nil {
 		st.Type = "telegram"
@@ -264,18 +311,25 @@ func (c *controller) deliver(ctx context.Context, r Receiver, rs *receiverState,
 		}
 	}
 	todo, cursor := c.pick(r, rs, evs)
-	if len(todo) > 0 && !c.deps.DryRun {
-		if err := c.send(ctx, r, todo); err != nil {
-			st.Pending, st.LastError = len(todo), err.Error()
-			c.deps.Log.Warn("notification not sent", "receiver", r.Name, "events", len(todo), "err", err)
-			return st, false, err
-		}
-		c.deps.Log.Info("notification sent", "receiver", r.Name, "events", len(todo))
-	}
 	if c.deps.DryRun {
 		st.Pending = len(todo)
 		st.Ready = true
-		return st, false, nil
+		return st, false, 0, nil
+	}
+	now := c.now()
+	if len(todo) > 0 {
+		if wait := throttle(r, rs, now); wait > 0 {
+			next := now.Add(wait)
+			st.Pending, st.NextSend, st.Ready, st.Sent = len(todo), &next, true, rs.Sent
+			return st, false, wait, nil
+		}
+		if err := c.send(ctx, r, todo); err != nil {
+			st.Pending, st.LastError = len(todo), err.Error()
+			c.deps.Log.Warn("notification not sent", "receiver", r.Name, "events", len(todo), "err", err)
+			return st, false, 0, err
+		}
+		rs.Recent = append(rs.Recent, now)
+		c.deps.Log.Info("notification sent", "receiver", r.Name, "events", len(todo))
 	}
 	changed := !cursor.Equal(rs.Cursor) || len(todo) > 0
 	rs.Cursor = cursor
@@ -288,10 +342,11 @@ func (c *controller) deliver(ctx context.Context, r Receiver, rs *receiverState,
 	for _, e := range todo {
 		rs.LastSent[e.Controller+"/"+e.Reason] = e.Time
 		switch {
+		case isNotification(e):
 		case e.Kind == runtime.EventWarning:
-			rs.Open[e.Controller] = true
-		case e.Reason == "Recovered":
-			delete(rs.Open, e.Controller)
+			rs.Open[openKey(e)] = true
+		case isRecovery(e):
+			closeOpen(rs.Open, e)
 		}
 		t := e.Time
 		st.LastSent = &t
@@ -304,7 +359,7 @@ func (c *controller) deliver(ctx context.Context, r Receiver, rs *receiverState,
 	}
 	rs.Sent += len(todo)
 	st.Sent, st.Ready = rs.Sent, true
-	return st, changed, nil
+	return st, changed, 0, nil
 }
 
 func (c *controller) secret(name string) (string, error) {
@@ -328,16 +383,9 @@ func (c *controller) send(ctx context.Context, r Receiver, evs []runtime.Event) 
 		if err != nil {
 			return err
 		}
-		tc := TelegramClient{Token: tok, HTTP: c.http}
-		// One message per maxPerMessage events, oldest first.
-		for len(evs) > 0 {
-			n := min(len(evs), maxPerMessage)
-			if err := tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.host, evs[:n])); err != nil {
-				return err
-			}
-			evs = evs[n:]
-		}
-		return nil
+		tc := telegram.Client{Token: tok, HTTP: c.http}
+		// Always one message: a backlog becomes a digest.
+		return tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.host, evs), 0)
 	case r.Webhook != nil:
 		u := r.Webhook.URL
 		if r.Webhook.URLSecretRef != "" {

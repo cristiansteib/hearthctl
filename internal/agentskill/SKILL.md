@@ -5,7 +5,7 @@ description: Operate hearthctl, the daemon + kubectl-like CLI that keeps a home 
 
 # hearthctl (skill for hearthctl {{HEARTHCTL_VERSION}})
 
-hearthctl runs controllers (ddns, selfupdate, node, notifier, backup) in a daemon; its CLI manages them as
+hearthctl runs controllers (ddns, selfupdate, node, notifier, backup, bot) in a daemon; its CLI manages them as
 Kubernetes-style resources stored in `/etc/hearthctl/config.yaml`. Newer versions keep these rules.
 
 ## Golden rules

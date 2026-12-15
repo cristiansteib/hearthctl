@@ -192,7 +192,7 @@ as_alice "printf wrong:token | hearthctl auth telegram --token-stdin --json" >/d
 tg=$(as_alice "printf %s 123456:e2e-bot-token | hearthctl auth telegram --token-stdin --json") || fail "auth telegram: $tg"
 [ "$(echo "$tg" | json 'd["bot"], d["chats"][0]["id"], d["via"]')" = "@e2e_bot 4242 daemon" ] && ok "auth telegram verified the bot, listed the chat, stored via daemon" || fail "auth telegram: $tg"
 grep -c 'e2e-bot-token' /var/lib/hearthctl/credentials/telegram-bot-token.enc >/dev/null && fail "telegram token in plaintext" || ok "  telegram-bot-token.enc encrypted"
-printf 'apiVersion: hearthctl/v1\nkind: Receiver\nmetadata: {name: alice}\nspec: {telegram: {chatID: "4242"}, match: {kinds: [Warning]}}\n' >/tmp/receiver.yaml
+printf 'apiVersion: hearthctl/v1\nkind: Receiver\nmetadata: {name: alice}\nspec: {telegram: {chatID: "4242"}, match: {kinds: [Warning]}, minInterval: 10s}\n' >/tmp/receiver.yaml
 as_alice "hearthctl apply -f /tmp/receiver.yaml" >/dev/null && ok "Receiver applied" || fail "apply receiver: $(as_alice 'hearthctl apply -f /tmp/receiver.yaml' 2>&1)"
 as_alice "hearthctl enable notifier" >/dev/null || fail "enable notifier"
 as_alice "timeout 40 hearthctl get node --watch -o json" >/tmp/watch.out 2>&1 &
@@ -210,9 +210,28 @@ as_alice "hearthctl reconcile ctl/notifier --wait 30s" >/dev/null || true
 [ "$(curl -s $FW/_ctl/tg/messages | json 'len(d)')" = "$n" ] && ok "  no repeat within repeatInterval" || fail "warning repeated"
 as_alice "hearthctl patch ctl node -p '{\"spec\":{\"settings\":{\"thresholds\":{\"diskUsedPercent\":99.99}}}}'" >/dev/null || fail "patch node back"
 wait_for 40 "DiskPressureResolved delivered" bash -c "curl -s $FW/_ctl/tg/messages | grep -q DiskPressureResolved"
-nt=$(as_alice "hearthctl notify --json 'hello <from> e2e'") && [ "$(echo "$nt" | json 'd["delivered"]')" = True ] && ok "hearthctl notify delivered (no token needed)" || fail "notify: $nt"
-[ "$(curl -s $FW/_ctl/tg/messages | json 'any(m["text"].endswith("hello &lt;from&gt; e2e") for m in d)')" = True ] && ok "  message escaped for Telegram" || fail "notify text: $(curl -s $FW/_ctl/tg/messages)"
-as_alice "echo piped | hearthctl notify -" >/dev/null && curl -s $FW/_ctl/tg/messages | grep -q piped && ok "  notify - reads stdin" || fail "notify stdin"
+nt=$(as_alice "hearthctl notify --json 'hello <from> e2e'") && [ "$(echo "$nt" | json 'd["delivered"] or d["queued"]')" = True ] && ok "hearthctl notify accepted (no token needed): delivered=$(echo "$nt" | json 'd["delivered"]')" || fail "notify: $nt"
+wait_for 30 "  notification delivered" bash -c "curl -s $FW/_ctl/tg/messages | grep -q 'hello'"
+[ "$(curl -s $FW/_ctl/tg/messages | json 'any("hello &lt;from&gt; e2e" in m["text"] for m in d)')" = True ] && ok "  message escaped for Telegram" || fail "notify text: $(curl -s $FW/_ctl/tg/messages)"
+as_alice "echo piped | hearthctl notify -" >/dev/null || fail "notify stdin"
+wait_for 30 "  notify - reads stdin" bash -c "curl -s $FW/_ctl/tg/messages | grep -q piped"
+tg_reply_has() { curl -s "$FW/_ctl/tg/messages" | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if any(m.get("reply_parameters") and sys.argv[1] in m["text"] for m in d) else 1)' "$1"; }
+tg_replies() { curl -s "$FW/_ctl/tg/messages" | json 'len([m for m in d if m.get("reply_parameters")])'; }
+as_alice "hearthctl patch ctl bot -p '{\"spec\":{\"enabled\":true,\"settings\":{\"allowedUsers\":[4242]}}}'" >/dev/null || fail "enable bot: $(as_alice "hearthctl patch ctl bot -p '{\"spec\":{\"enabled\":true,\"settings\":{\"allowedUsers\":[4242]}}}'" 2>&1)"
+wait_for 30 "bot listening (in the daemon)" bash -c "[ \"\$(hearthctl get ctl bot -o jsonpath='{.status.phase}')\" = Ready ]"
+curl -fs -X POST --data-binary /status "$FW/_ctl/tg/push?from=4242" >/dev/null
+wait_for 20 "/status answered over Telegram" tg_reply_has "ddns ·"
+curl -fs -X POST --data-binary /ip "$FW/_ctl/tg/push?from=4242" >/dev/null
+wait_for 20 "/ip answered" tg_reply_has "IPv4"
+curl -fs -X POST --data-binary /reconcile_ddns "$FW/_ctl/tg/push?from=4242" >/dev/null
+wait_for 30 "/reconcile_ddns ran ddns" tg_reply_has "ddns reconciled"
+n=$(tg_replies)
+curl -fs -X POST --data-binary /status "$FW/_ctl/tg/push?from=999" >/dev/null
+sleep 3
+[ "$(tg_replies)" = "$n" ] && ok "  a user not allowed gets no reply" || fail "answered a stranger"
+[ "$(hearthctl get ctl bot -o jsonpath='{.status.details.ignored}')" -ge 1 ] && ok "  ...and is counted as ignored" || fail "ignored count"
+pgrep -f 'controller-host bot' >/dev/null && fail "bot has a process" || ok "  bot runs inside the daemon (no process)"
+as_alice "hearthctl disable bot" >/dev/null
 
 chown hearthctl:hearthctl /var/backups/hearthctl
 printf 'apiVersion: hearthctl/v1\nkind: Backup\nmetadata: {name: config}\nspec:\n  paths: [/etc/hearthctl]\n  destination: {local: {path: /var/backups/hearthctl}}\n  encryption: {recipients: [%s]}\n  retention: {keepLast: 1}\n' "$AGE_RECIPIENT" >/tmp/backup.yaml

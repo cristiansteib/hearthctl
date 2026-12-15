@@ -86,7 +86,24 @@ type Deps struct {
 	// Events reads the daemon's recent events (the watch side of the API
 	// server): controllers that declare Watches use it to see what changed.
 	Events EventReader
+	// Daemon is the daemon itself, for controllers that run in it
+	// (ProcessInDaemon) and act for a person, like the chat bot; nil in a
+	// controller process.
+	Daemon DaemonAPI
 }
+
+// DaemonAPI is what an in-daemon controller may ask of the daemon: what a
+// CLI user can see and run over the socket, nothing more.
+type DaemonAPI interface {
+	Health() HealthInfo
+	Statuses() []ControllerStatus
+	Status(name string) (ControllerStatus, bool)
+	Events(controller string, limit int) []Event
+	Trigger(ctx context.Context, name string, wait time.Duration) (ControllerStatus, error)
+	Check(ctx context.Context, name string) (ControllerStatus, error)
+}
+
+var _ DaemonAPI = (*Manager)(nil)
 
 // EventReader reads recent events, oldest first.
 type EventReader interface {

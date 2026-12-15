@@ -15,18 +15,8 @@ import (
 	"time"
 
 	"github.com/cristiansteib/hearthctl/internal/runtime"
-	"github.com/cristiansteib/hearthctl/internal/testhooks"
+	"github.com/cristiansteib/hearthctl/internal/telegram"
 )
-
-// TelegramAPIBase is the Bot API endpoint.
-const TelegramAPIBase = "https://api.telegram.org"
-
-func telegramBase() string {
-	if v := testhooks.Getenv("HEARTHCTL_TELEGRAM_API_BASE"); v != "" {
-		return v
-	}
-	return TelegramAPIBase
-}
 
 // sendError is a failed delivery. It never contains the token (the bot
 // token is part of Telegram's URL: transport errors are reduced to their
@@ -49,162 +39,89 @@ func scrub(err error) error {
 	return err
 }
 
-// Telegram talks to the Bot API.
-type TelegramClient struct {
-	Token string
-	Base  string
-	HTTP  *http.Client
-}
+// telegramMax keeps a message under Telegram's 4096-character limit.
+const telegramMax = telegram.MaxText
 
-func (t TelegramClient) call(ctx context.Context, method string, body any, out any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return err
+// telegramText renders events as one message, oldest first. Repeats of a
+// controller/reason are folded into one line with their count and the
+// latest message; entries that do not fit are summarised at the end.
+func telegramText(host string, evs []runtime.Event) string {
+	type group struct {
+		first, last runtime.Event
+		n           int
 	}
-	base := t.Base
-	if base == "" {
-		base = telegramBase()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+t.Token+"/"+method, bytes.NewReader(b))
-	if err != nil {
-		return &sendError{msg: "telegram: bad request"}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	hc := t.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second}
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return scrub(err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return scrub(err)
-	}
-	var r struct {
-		OK          bool            `json:"ok"`
-		Description string          `json:"description"`
-		Result      json.RawMessage `json:"result"`
-		Parameters  struct {
-			RetryAfter int `json:"retry_after"`
-		} `json:"parameters"`
-	}
-	if err := json.Unmarshal(data, &r); err != nil {
-		return &sendError{msg: fmt.Sprintf("telegram %s: HTTP %d", method, resp.StatusCode)}
-	}
-	if !r.OK {
-		e := &sendError{msg: fmt.Sprintf("telegram %s: %s (HTTP %d)", method, r.Description, resp.StatusCode)}
-		e.retryAfter = time.Duration(r.Parameters.RetryAfter) * time.Second
-		e.auth = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound
-		return e
-	}
-	if out != nil {
-		return json.Unmarshal(r.Result, out)
-	}
-	return nil
-}
-
-// Bot is what getMe returns.
-type Bot struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-}
-
-// GetMe verifies the token.
-func (t TelegramClient) GetMe(ctx context.Context) (Bot, error) {
-	var b Bot
-	return b, t.call(ctx, "getMe", struct{}{}, &b)
-}
-
-// Chat is a chat the bot recently received a message from.
-type Chat struct {
-	ID    int64  `json:"id"`
-	Type  string `json:"type"`
-	Title string `json:"title,omitempty"`
-	Name  string `json:"name,omitempty"`
-}
-
-// RecentChats lists the chats of the updates Telegram holds for the bot
-// (send the bot a message first). It does not consume them.
-func (t TelegramClient) RecentChats(ctx context.Context) ([]Chat, error) {
-	var ups []struct {
-		Message *struct {
-			Chat struct {
-				ID        int64  `json:"id"`
-				Type      string `json:"type"`
-				Title     string `json:"title"`
-				Username  string `json:"username"`
-				FirstName string `json:"first_name"`
-			} `json:"chat"`
-		} `json:"message"`
-	}
-	if err := t.call(ctx, "getUpdates", map[string]any{"limit": 50, "timeout": 0}, &ups); err != nil {
-		return nil, err
-	}
-	seen := map[int64]bool{}
-	var out []Chat
-	for _, u := range ups {
-		if u.Message == nil || seen[u.Message.Chat.ID] {
+	var groups []*group
+	byKey := map[string]*group{}
+	for _, e := range evs {
+		key := e.Controller + "/" + e.Reason + "/" + string(e.Kind)
+		if isNotification(e) {
+			key += "/" + e.Message
+		}
+		if g := byKey[key]; g != nil {
+			g.last, g.n = e, g.n+1
 			continue
 		}
-		c := u.Message.Chat
-		seen[c.ID] = true
-		name := c.Username
-		if name == "" {
-			name = c.FirstName
-		}
-		out = append(out, Chat{ID: c.ID, Type: c.Type, Title: c.Title, Name: name})
+		g := &group{first: e, last: e, n: 1}
+		byKey[key] = g
+		groups = append(groups, g)
 	}
-	return out, nil
-}
-
-// SendMessage sends HTML text.
-func (t TelegramClient) SendMessage(ctx context.Context, chatID, text string) error {
-	return t.call(ctx, "sendMessage", map[string]any{
-		"chat_id": chatID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true,
-	}, nil)
-}
-
-// telegramText renders events as one message (Telegram allows 4096 chars).
-func telegramText(host string, evs []runtime.Event) string {
 	var b strings.Builder
-	shown := evs
-	if len(shown) > maxPerMessage {
-		shown = shown[:maxPerMessage]
-	}
-	for i, e := range shown {
-		if i > 0 {
+	shown := 0
+	for _, g := range groups {
+		entry := telegramEntry(host, g.last, g.n, len(evs) > 1)
+		if shown == maxPerMessage || b.Len()+len(entry)+2 > telegramMax-80 {
+			break
+		}
+		if shown > 0 {
 			b.WriteString("\n\n")
 		}
+		b.WriteString(entry)
+		shown++
+	}
+	if rest := len(groups) - shown; rest > 0 {
+		fmt.Fprintf(&b, "\n\n… and %d more (hearthctl get events)", rest)
+	}
+	return b.String()
+}
+
+// telegramEntry renders one (folded) event; it never exceeds telegramMax/2.
+func telegramEntry(host string, e runtime.Event, n int, stamp bool) string {
+	limit := 600
+	if isNotification(e) {
+		limit = runtime.MaxNotificationBytes
+	}
+	for {
+		var b strings.Builder
 		if isNotification(e) {
 			icon := "💬"
 			if e.Kind == runtime.EventWarning {
 				icon = "⚠️"
 			}
-			fmt.Fprintf(&b, "%s <b>%s</b>\n%s", icon, html.EscapeString(host), html.EscapeString(truncate(e.Message, runtime.MaxNotificationBytes)))
-			continue
+			fmt.Fprintf(&b, "%s <b>%s</b>\n%s", icon, html.EscapeString(host), html.EscapeString(truncate(e.Message, limit)))
+		} else {
+			icon := "✅"
+			switch {
+			case e.Kind == runtime.EventWarning:
+				icon = "⚠️"
+			case e.Reason == "Rebooted":
+				icon = "🔄"
+			case !isRecovery(e):
+				icon = "ℹ️"
+			}
+			fmt.Fprintf(&b, "%s <b>%s</b> · %s · %s", icon, html.EscapeString(host), html.EscapeString(e.Controller), html.EscapeString(e.Reason))
+			if n > 1 {
+				fmt.Fprintf(&b, " ×%d", n)
+			}
+			fmt.Fprintf(&b, "\n%s", html.EscapeString(truncate(e.Message, limit)))
 		}
-		icon := "✅"
-		switch {
-		case e.Kind == runtime.EventWarning:
-			icon = "⚠️"
-		case e.Reason == "Rebooted":
-			icon = "🔄"
-		case !isRecovery(e):
-			icon = "ℹ️"
-		}
-		fmt.Fprintf(&b, "%s <b>%s</b> · %s · %s\n%s", icon, html.EscapeString(host), html.EscapeString(e.Controller),
-			html.EscapeString(e.Reason), html.EscapeString(truncate(e.Message, 600)))
-		if len(evs) > 1 || time.Since(e.Time) > 2*time.Minute {
+		if stamp || time.Since(e.Time) > 2*time.Minute {
 			fmt.Fprintf(&b, "\n<i>%s</i>", e.Time.Local().Format("Jan 2 15:04:05"))
 		}
+		if b.Len() <= telegramMax/2 || limit <= 100 {
+			return b.String()
+		}
+		limit /= 2 // escaping grew it: cut the text, never the markup
 	}
-	if n := len(evs) - len(shown); n > 0 {
-		fmt.Fprintf(&b, "\n\n… and %d more (hearthctl get events)", n)
-	}
-	return b.String()
 }
 
 func truncate(s string, n int) string {

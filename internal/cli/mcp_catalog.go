@@ -111,6 +111,12 @@ var mcpFeatureCatalog = map[string]mcpFeatureOverride{
 			ann:   &mcp.Annotations{OpenWorldHint: true},
 		}},
 	},
+	"bot": {
+		instructions: []string{
+			"The bot answers Telegram commands (/status, /node, /ip, /events, /reconcile, /check) from spec.allowedUsers only. It needs its own bot per node: a bot has a single reader of its messages.",
+			"Bot tokens are secrets: never ask for one or pass it through a tool. Ask the human to run `hearthctl auth telegram --secret <name>` on the host.",
+		},
+	},
 	"backup": {
 		instructions: []string{
 			"Backups are added with backup_apply (kind Backup); encryption.recipients must be age public keys (age1...). Never ask for or handle the private identity.",

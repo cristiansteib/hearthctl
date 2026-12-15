@@ -237,6 +237,23 @@ honoured. `POST /v1/events` (`hearthctl notify`) records an event of source
 `hearthctl` with reason `Notification`; the notifier sends those to every receiver,
 ignoring `match` and `repeatInterval`.
 
+Anti-flood, per receiver: `repeatInterval` per controller/reason; open warnings are
+tracked per controller/reason, so a recovery is sent once and only after its warning;
+at most one message per `minInterval` (a burst waits, `RequeueAfter`, and goes out as
+one message); at most `maxPerHour`, past which events wait and become one digest. A
+message folds repeats (`×N`) and stays under 4096 characters.
+
+## bot controller
+
+In the daemon (`Deps.Daemon`, the `DaemonAPI` subset of the manager: statuses,
+events, trigger, check). Its Source long-polls `getUpdates` (50s) with the node's own
+bot token, registers the `/` menu (`setMyCommands`), and answers fixed commands from
+`allowedUsers` only, for messages under 2 minutes old, at most 20 a minute per user.
+One reader per bot: a 409 sets `ConflictingListener` (Warning event) and backs off
+10 minutes instead of competing; one bot per node, all in a group for the fleet. The
+Reconcile publishes the listener's state; a dry run only verifies the token (reading
+messages would consume them).
+
 ## backup controller
 
 On demand, 6h timeout. Each backup is due by `schedule` (interval since the last

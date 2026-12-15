@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -62,18 +63,37 @@ func (f *fakeTelegram) sent() []string {
 	return out
 }
 
+// fakeClock is the time of the controller and the events of one test.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.t
+}
+
+func (f *fakeClock) Add(d time.Duration) {
+	f.mu.Lock()
+	f.t = f.t.Add(d)
+	f.mu.Unlock()
+}
+
+var clocks sync.Map // *controller -> *fakeClock
+
 type events struct {
 	mu  sync.Mutex
+	clk *fakeClock
 	evs []runtime.Event
 }
 
 func (e *events) add(kind runtime.EventKind, ctrl, reason, msg string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	t := time.Now()
-	if n := len(e.evs); n > 0 && !t.After(e.evs[n-1].Time) {
-		t = e.evs[n-1].Time.Add(time.Microsecond)
-	}
+	e.clk.Add(time.Microsecond) // after the cursor, in order
+	t := e.clk.Now()
 	e.evs = append(e.evs, runtime.Event{Time: t, Controller: ctrl, Kind: kind, Reason: reason, Message: msg})
 }
 
@@ -116,18 +136,25 @@ func setup(t *testing.T, spec string) (*controller, *fakeTelegram, *events, *run
 	srv := httptest.NewServer(tg.handler(t))
 	t.Cleanup(srv.Close)
 	t.Setenv("HEARTHCTL_TELEGRAM_API_BASE", srv.URL)
-	evs := &events{}
+	clk := &fakeClock{t: time.Now()}
+	evs := &events{clk: clk}
 	ms := runtime.NewMemoryStatus(Name, Description)
 	c := New(runtime.Deps{Status: ms, Events: evs, StateDir: t.TempDir(), Secrets: memSecrets{DefaultTelegramSecret: token + "\n"}}).(*controller)
-	c.host = "pi"
+	c.host, c.now = "pi", clk.Now
+	clocks.Store(c, clk)
 	if err := c.Configure(decoder(spec)); err != nil {
 		t.Fatal(err)
 	}
 	return c, tg, evs, ms
 }
 
+// reconcile runs one reconcile two minutes after the previous one, past
+// the receivers' minInterval.
 func reconcile(t *testing.T, c *controller) error {
 	t.Helper()
+	if clk, ok := clocks.Load(c); ok {
+		clk.(*fakeClock).Add(2 * time.Minute)
+	}
 	_, err := c.Reconcile(context.Background(), runtime.Request{Key: runtime.DefaultKey, Reason: "watch"})
 	return err
 }
@@ -191,7 +218,9 @@ func TestNotifierSendsWhatMatchesAtLeastOnce(t *testing.T) {
 		t.Fatalf("token leaked in %v", err)
 	}
 	c2 := New(c.deps).(*controller)
-	c2.host = "pi"
+	c2.host, c2.now = "pi", c.now
+	clk, _ := clocks.Load(c)
+	clocks.Store(c2, clk)
 	if err := c2.Configure(decoder(telegramSpec)); err != nil {
 		t.Fatal(err)
 	}
@@ -257,9 +286,11 @@ func TestWebhookReceiver(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	evs := &events{}
+	clk := &fakeClock{t: time.Now()}
+	evs := &events{clk: clk}
 	c := New(runtime.Deps{Events: evs, StateDir: t.TempDir(), Secrets: memSecrets{"hook": srv.URL}}).(*controller)
-	c.host = "pi"
+	c.host, c.now = "pi", clk.Now
+	clocks.Store(c, clk)
 	// httptest serves http on 127.0.0.1, which checkURL allows.
 	if err := c.Configure(decoder(`receivers: [{name: hook, webhook: {urlSecretRef: hook}, match: {kinds: [Warning, Normal]}}]`)); err != nil {
 		t.Fatal(err)
@@ -296,5 +327,89 @@ func TestNotificationsReachEveryReceiverEveryTime(t *testing.T) {
 	got := tg.sent()
 	if len(got) != 2 || got[0] != "💬 <b>pi</b>\nbackup &lt;done&gt; &amp; ok" || !strings.Contains(got[1], "second") {
 		t.Fatalf("sent %q", got)
+	}
+}
+
+func TestNoFlood(t *testing.T) {
+	c, tg, evs, ms := setup(t, `receivers:
+  - name: me
+    telegram: {chatID: "42"}
+    maxPerHour: 3
+`)
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	// A flapping condition: one warning and one recovery per repeat interval.
+	for range 5 {
+		evs.add(runtime.EventWarning, "node", "DiskPressure", "/ is 90% full")
+		evs.add(runtime.EventNormal, "node", "DiskPressureResolved", "below again")
+	}
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	got := tg.sent()
+	if len(got) != 1 || strings.Count(got[0], "DiskPressure ") != 1 || strings.Count(got[0], "DiskPressureResolved") != 1 {
+		t.Fatalf("flapping: %q", got)
+	}
+	evs.add(runtime.EventWarning, "node", "DiskPressure", "again")
+	evs.add(runtime.EventNormal, "node", "DiskPressureResolved", "below again")
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := tg.sent(); len(got) != 0 {
+		t.Fatalf("a suppressed warning's recovery was sent: %q", got)
+	}
+
+	// A burst within minInterval waits and goes out as one message.
+	evs.add(runtime.EventWarning, "ddns", "Failed", "a")
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	evs.add(runtime.EventWarning, "backup", "BackupFailed", "b")
+	evs.add(runtime.EventNormal, runtime.NotifySource, runtime.ReasonNotification, "c")
+	clk, _ := clocks.Load(c)
+	clk.(*fakeClock).Add(10 * time.Second)
+	res, err := c.Reconcile(context.Background(), runtime.Request{Key: runtime.DefaultKey, Reason: "watch"})
+	if err != nil || res.RequeueAfter < 49*time.Second || res.RequeueAfter > 50*time.Second {
+		t.Fatalf("batching: %+v %v", res, err)
+	}
+	if got := tg.sent(); len(got) != 1 {
+		t.Fatalf("burst: %q", got)
+	}
+	var d Details
+	_ = json.Unmarshal(ms.Snapshot().Details, &d)
+	if d.Receivers[0].Pending != 2 || d.Receivers[0].NextSend == nil {
+		t.Fatalf("pending %+v", d.Receivers[0])
+	}
+	// The hourly cap (3) is reached: the rest waits for the hour to pass.
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := tg.sent(); len(got) != 1 || !strings.Contains(got[0], "BackupFailed") {
+		t.Fatalf("batch: %q", got)
+	}
+	evs.add(runtime.EventWarning, "selfupdate", "UpdateFailed", "d")
+	if err := reconcile(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := tg.sent(); len(got) != 0 {
+		t.Fatalf("over the hourly cap: %q", got)
+	}
+}
+
+func TestTelegramTextFitsAndFolds(t *testing.T) {
+	var evs []runtime.Event
+	for i := range 40 {
+		evs = append(evs, runtime.Event{Time: time.Now(), Controller: "c" + strconv.Itoa(i%20), Kind: runtime.EventWarning, Reason: "R",
+			Message: strings.Repeat("<&>", 300)})
+	}
+	s := telegramText("pi", evs)
+	if len(s) > 4096 || !strings.Contains(s, "×2") || !strings.Contains(s, "more (hearthctl get events)") {
+		t.Fatalf("%d bytes:\n%s", len(s), s)
+	}
+	long := []runtime.Event{{Time: time.Now(), Controller: runtime.NotifySource, Reason: runtime.ReasonNotification, Kind: runtime.EventNormal,
+		Message: strings.Repeat("<", runtime.MaxNotificationBytes)}}
+	if s := telegramText("pi", long); len(s) > 4096 || strings.Count(s, "<b>") != 1 || !strings.HasSuffix(strings.Split(s, "\n")[1], "…") {
+		t.Fatalf("notification: %d bytes", len(s))
 	}
 }
