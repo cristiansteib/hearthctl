@@ -11,6 +11,10 @@ import (
 
 const colGap = 2
 
+// shortCell is the widest a column can be and still count as short: it is
+// never cut, only dropped (fits "12.3Mi ↑45.6Mi").
+const shortCell = 14
+
 // row is one rendered object.
 type row struct {
 	name   string
@@ -150,13 +154,37 @@ func fitColumns(cols []resources.Column, rows []row, avail int) layout {
 		}
 		return t
 	}
-	// A column may give up a third of its natural width before columns drop.
-	soft := make([]int, n)
-	for j := range soft {
-		soft[j] = max(mins[j], (natural[j]*2+2)/3)
+	// Short values (statuses, numbers, ages, booleans) are unreadable when
+	// cut, so such a column keeps its full width: it is dropped by priority
+	// instead. Long ones (names, messages) shrink towards their minimum.
+	for j := range mins {
+		if natural[j] <= shortCell {
+			mins[j] = natural[j]
+		}
+	}
+	// A long column may give up a third of its natural width before
+	// columns drop, but only once every column of a higher priority number
+	// is hidden: a less important column never costs a more important one
+	// its text.
+	soft := func(j int) int {
+		for k, c := range cols {
+			if vis[k] && c.Priority > cols[j].Priority {
+				return natural[j]
+			}
+		}
+		return max(mins[j], (natural[j]*2+2)/3)
+	}
+	softSum := func() int {
+		ws := make([]int, n)
+		for j := range ws {
+			ws[j] = soft(j)
+		}
+		return sum(ws)
 	}
 	hidden := 0
-	for sum(soft) > avail {
+	// dropOne hides the visible column with the highest priority number
+	// (the later one on a tie); priority 0 columns are never dropped.
+	dropOne := func() bool {
 		drop := -1
 		for j, c := range cols {
 			if vis[j] && c.Priority > 0 && (drop < 0 || c.Priority >= cols[drop].Priority) {
@@ -164,10 +192,15 @@ func fitColumns(cols []resources.Column, rows []row, avail int) layout {
 			}
 		}
 		if drop < 0 {
-			break
+			return false
 		}
 		vis[drop] = false
 		hidden++
+		return true
+	}
+	for softSum() > avail && dropOne() {
+	}
+	for sum(mins) > avail && dropOne() {
 	}
 	w := append([]int(nil), natural...)
 	for sum(w) > avail {
@@ -181,6 +214,8 @@ func fitColumns(cols []resources.Column, rows []row, avail int) layout {
 			w[wi]--
 			continue
 		}
+		// Only priority 0 columns are left at their minimum: drop trailing
+		// ones, then cut what remains.
 		last, count := -1, 0
 		for j := range vis {
 			if vis[j] {

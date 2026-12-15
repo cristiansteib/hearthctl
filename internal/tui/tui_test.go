@@ -590,3 +590,48 @@ func TestSnapshots(t *testing.T) {
 		})
 	}
 }
+
+// TestShortCellsAreNeverCut reproduces a 140-column Controllers table: short
+// values (memory, booleans) must keep their width, and low-priority columns
+// drop instead.
+func TestShortCellsAreNeverCut(t *testing.T) {
+	cols := []resources.Column{
+		{Name: "Name", MinWidth: 12}, {Name: "Status", MinWidth: 9},
+		{Name: "CPU", Priority: 1, MinWidth: 10}, {Name: "Memory", Priority: 1, MinWidth: 11},
+		{Name: "Restarts", Priority: 2, MinWidth: 8}, {Name: "Last success", Priority: 2, MinWidth: 12},
+		{Name: "Dry-run", Priority: 3}, {Name: "Failures", Priority: 3},
+		{Name: "Message", Priority: 1, MinWidth: 20},
+	}
+	rows := []row{
+		{cells: []string{"ddns", "Ready", "0.0% ↑17%", "9.1Mi ↑10Mi", "0", "1m", "false", "0", "1 record in sync"}},
+		{cells: []string{"selfupdate", "Ready", "0.0% ↑11%", "8.2Mi ↑9.3Mi", "0", "16m", "false", "0", "running v0.0.6, latest v0.0.6"}},
+	}
+	for _, width := range []int{70, 90, 110, 130, 140} {
+		l := fitColumns(cols, rows, width)
+		if l.total() > width {
+			t.Errorf("%d: table is %d wide", width, l.total())
+		}
+		for k, j := range l.idx {
+			natural := width2(cols[j].Name, rows, j)
+			if natural <= shortCell && l.w[k] < natural {
+				t.Errorf("%d: %s cut to %d (needs %d)", width, cols[j].Name, l.w[k], natural)
+			}
+		}
+	}
+	// Wide enough for everything but the low-priority columns, the message
+	// is kept whole.
+	l := fitColumns(cols, rows, 110)
+	for k, j := range l.idx {
+		if cols[j].Name == "Message" && l.w[k] < width("running v0.0.6, latest v0.0.6") {
+			t.Errorf("110: message cut to %d while columns could drop: %v", l.w[k], l.idx)
+		}
+	}
+}
+
+func width2(name string, rows []row, j int) int {
+	n := width(name)
+	for _, r := range rows {
+		n = max(n, width(r.cells[j]))
+	}
+	return n
+}
