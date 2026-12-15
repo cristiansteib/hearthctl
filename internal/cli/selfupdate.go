@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	execpkg "os/exec"
 	"path/filepath"
 	"strings"
 
@@ -26,8 +27,20 @@ var (
 	selfUpdateGeteuid    = os.Geteuid
 	selfUpdateExecutable = os.Executable
 	selfUpdateBinPath    = update.DefaultBinPath
-	selfUpdateStateDir   = update.DefaultStateDir
-	selfUpdateLockPath   = update.DefaultLockPath
+	// selfUpdateRefreshUnits rewrites the units from the installed binary.
+	// hearthctl-update.service sees /etc read-only, so the work runs in a
+	// transient unit of its own (root, outside that sandbox).
+	selfUpdateRefreshUnits = func(ctx context.Context) error {
+		out, err := execpkg.CommandContext(ctx, "systemd-run", "--wait", "--collect", "--quiet",
+			"--unit=hearthctl-refresh-units", "--description=hearthctl: refresh service units",
+			"--", selfUpdateBinPath, "install", "--refresh-units").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	selfUpdateStateDir = update.DefaultStateDir
+	selfUpdateLockPath = update.DefaultLockPath
 	// selfUpdateRequestOwner is the uid that must own the request dir (the
 	// hearthctl user); -1 skips the check (no such user: dev machine).
 	selfUpdateRequestOwner = func() int {
@@ -227,6 +240,13 @@ func (e *cliEnv) selfUpdate(ctx context.Context, f selfUpdateFlags) error {
 		}
 		if err != nil {
 			return newErr(api.CodeInvalidArgument, "", "bad update request: %v", err)
+		}
+		if req.RefreshUnits {
+			if err := selfUpdateRefreshUnits(ctx); err != nil {
+				return newErr(api.CodeInternal, "check `journalctl -u hearthctl-refresh-units`", "refresh the service units: %v", err)
+			}
+			out.Message = "service units refreshed"
+			return e.p().emit(out, human)
 		}
 		target = req.Version
 		if results.IsBad(target) && !f.force {

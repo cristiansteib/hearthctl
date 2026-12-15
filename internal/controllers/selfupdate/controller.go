@@ -1,9 +1,12 @@
 package selfupdate
 
 import (
+	"strings"
+
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cristiansteib/hearthctl/deploy"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -79,9 +82,19 @@ type options struct {
 	// resultDir is where root writes result.jsonc and bad-versions.jsonc
 	// (default update.DefaultStateDir; the daemon can only read it).
 	resultDir update.Dir
+	// unitDir is where the systemd units are installed (default
+	// /etc/systemd/system).
+	unitDir string
 }
 
+// unitSettle: how long the daemon runs before it asks for a unit refresh,
+// so that the update that started it has finished its stability window.
+const unitSettle = 2 * time.Minute
+
+const ReasonUnitsRefreshRequested = "UnitsRefreshRequested"
+
 type controller struct {
+	started   time.Time // when this controller (and so the daemon) started
 	deps      runtime.Deps
 	opts      options
 	updateDir update.Dir
@@ -113,6 +126,9 @@ func newController(deps runtime.Deps, opts options) *controller {
 	if opts.resultDir == "" {
 		opts.resultDir = update.Dir(update.DefaultStateDir)
 	}
+	if opts.unitDir == "" {
+		opts.unitDir = "/etc/systemd/system"
+	}
 	if opts.jitter == nil {
 		opts.jitter = func(d time.Duration) time.Duration {
 			return time.Duration(float64(d) * (0.9 + 0.2*rand.Float64()))
@@ -125,6 +141,7 @@ func newController(deps runtime.Deps, opts options) *controller {
 		stateDir:  update.Dir(deps.StateDir),
 
 		spec:      DefaultSpec(),
+		started:   opts.now(),
 		lastNotes: map[string]string{},
 	}
 }
@@ -228,6 +245,14 @@ func (c *controller) Reconcile(ctx context.Context, _ runtime.Request) (runtime.
 	switch {
 	case !d.UpdateAvailable:
 		reason, msg = ReasonUpToDate, fmt.Sprintf("running %s, latest %s", cur, latest)
+		if spec.Auto && !c.deps.DryRun {
+			if wait, err := c.requestUnitRefresh(now, cur, pending); err != nil {
+				c.deps.Status.SetDetails(d)
+				return runtime.Result{}, err
+			} else if wait > 0 && wait < next.RequeueAfter {
+				next.RequeueAfter = wait
+			}
+		}
 	case slices.Contains(d.BadVersions, latest):
 		reason, msg = ReasonBadVersion, fmt.Sprintf("%s failed to install before; skipped (remove it from %s/%s, or run `sudo hearthctl self-update --force`, to retry)", latest, results, update.BadVersionFile)
 		c.note("bad", runtime.EventWarning, "SkippedBadVersion", msg)
@@ -308,4 +333,29 @@ func (c *controller) saveState(s state) {
 	if err != nil {
 		c.deps.Log.Warn("cannot persist selfupdate state", "err", err)
 	}
+}
+
+// requestUnitRefresh asks root (through the update request) to rewrite the
+// systemd units when the installed ones differ from those of this binary:
+// a self-update replaces the binary, and the updater that did it (the
+// previous version) knows nothing of the new units. It waits until the
+// daemon has run for unitSettle, so the update is over, and asks again only
+// after staleRequestAge. It returns how long to wait before checking again.
+func (c *controller) requestUnitRefresh(now time.Time, cur string, pending update.Request) (time.Duration, error) {
+	stale := deploy.StaleUnits(c.opts.unitDir)
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	if up := now.Sub(c.started); up < unitSettle {
+		return unitSettle - up, nil
+	}
+	if pending.RefreshUnits && pending.Version == cur && now.Sub(pending.RequestedAt) < staleRequestAge {
+		return 0, nil
+	}
+	if err := c.updateDir.WriteRequest(update.Request{Version: cur, RequestedAt: now, RefreshUnits: true}); err != nil {
+		return 0, fmt.Errorf("write unit refresh request: %w", err)
+	}
+	c.event(runtime.EventNormal, ReasonUnitsRefreshRequested,
+		fmt.Sprintf("service units differ from %s (%s); requested a refresh", cur, strings.Join(stale, ", ")))
+	return 0, nil
 }

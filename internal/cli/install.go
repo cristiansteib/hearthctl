@@ -188,6 +188,11 @@ func (in *Installer) Install(ctx context.Context, o installOpts) (*InstallOutput
 	if err := in.requireRoot("sudo hearthctl install"); err != nil {
 		return nil, err
 	}
+	unlock, err := in.lockUpdates()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	out := &InstallOutput{Version: in.Version, NextSteps: []string{}}
 	var steps actionLog
 	defer func() { out.Actions, out.Changed = steps.result() }()
@@ -849,7 +854,7 @@ func removeIfExists(path string) (bool, error) {
 
 func newInstallCmd(e *cliEnv) *cobra.Command {
 	var admins []string
-	var noStart bool
+	var noStart, refreshUnits bool
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install hearthctl as a system service (root; idempotent): user, directories, binary, systemd units",
@@ -858,7 +863,13 @@ func newInstallCmd(e *cliEnv) *cobra.Command {
 			in := newInstaller(e)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
-			out, err := in.Install(ctx, installOpts{Admins: admins, NoStart: noStart})
+			var out *InstallOutput
+			var err error
+			if refreshUnits {
+				out, err = in.RefreshUnits(ctx)
+			} else {
+				out, err = in.Install(ctx, installOpts{Admins: admins, NoStart: noStart})
+			}
 			if err != nil {
 				return err
 			}
@@ -870,6 +881,8 @@ func newInstallCmd(e *cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringArrayVar(&admins, "admin", nil, "user to add to the hearthctl group so they can use hearthctl without sudo (repeatable; default $SUDO_USER)")
 	cmd.Flags().BoolVar(&noStart, "no-start", false, "write files and units but do not enable or start the services")
+	cmd.Flags().BoolVar(&refreshUnits, "refresh-units", false, "only rewrite the systemd units and the AppArmor profile, and restart the service if they changed (run by self-update)")
+	_ = cmd.Flags().MarkHidden("refresh-units")
 	return annotate(cmd, "no", true, "InstallOutput")
 }
 
@@ -1017,4 +1030,71 @@ func (in *Installer) ensureAppArmor(ctx context.Context) (InstallAction, bool, e
 		return act, true, newErr(api.CodeInternal, "check `apparmor_parser -r "+appArmorProfile+"`", "load the AppArmor profile: %v", err)
 	}
 	return act, true, nil
+}
+
+// lockUpdates takes the self-update lock, so that install never restarts
+// the daemon during an update's stability window (the update would take
+// the restart for a failure and roll back).
+func (in *Installer) lockUpdates() (func(), error) {
+	p := in.p(update.DefaultLockPath)
+	if _, err := os.Stat(filepath.Dir(p)); err != nil {
+		return func() {}, nil // no /run (a test root): nothing can be updating
+	}
+	unlock, err := safefs.Lock(p)
+	if errors.Is(err, safefs.ErrLocked) {
+		return nil, newErr(api.CodeUnavailable, "wait for it to finish (`journalctl -fu hearthctl-update`) and retry", "a self-update is in progress")
+	}
+	if err != nil {
+		return nil, newErr(api.CodeInternal, "", "lock %s: %v", p, err)
+	}
+	return unlock, nil
+}
+
+// RefreshUnits rewrites the systemd units and the AppArmor profile from
+// this binary, reloads systemd and restarts the daemon if anything changed.
+// self-update runs it once the new version has settled, so that updates
+// need no `sudo hearthctl install`.
+func (in *Installer) RefreshUnits(ctx context.Context) (*InstallOutput, error) {
+	if err := in.requireRoot("sudo hearthctl install"); err != nil {
+		return nil, err
+	}
+	unlock, err := in.lockUpdates()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	out := &InstallOutput{Version: in.Version, NextSteps: []string{}}
+	var steps actionLog
+	defer func() { out.Actions, out.Changed = steps.result() }()
+	names, err := unitNames()
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, n := range names {
+		a, err := in.ensureUnit(n)
+		if err != nil {
+			return nil, err
+		}
+		steps.add(a)
+		changed = changed || a.Changed
+	}
+	if a, ok, err := in.ensureAppArmor(ctx); err != nil {
+		return nil, err
+	} else if ok {
+		steps.add(a)
+		changed = changed || a.Changed
+	}
+	if !changed || !in.Has("systemctl") {
+		return out, nil
+	}
+	if err := in.run(ctx, "systemctl", "daemon-reload"); err != nil {
+		return nil, newErr(api.CodeInternal, "", "%v", err)
+	}
+	steps.add(InstallAction{Step: "systemd-reload", Changed: true})
+	if err := in.run(ctx, "systemctl", "try-restart", daemonUnit); err != nil {
+		return nil, newErr(api.CodeInternal, "check `journalctl -u hearthctl`", "%v", err)
+	}
+	steps.add(InstallAction{Step: "restart", Target: daemonUnit, Changed: true})
+	return out, nil
 }

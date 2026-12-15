@@ -106,7 +106,7 @@ func (e *cliEnv) runDaemon(ctx context.Context, dry bool) error {
 	if hide := hiddenFromControllers(paths.Secrets); len(hide) > 0 {
 		if err := e.probeSandbox(ctx, hide); err != nil {
 			isolation = "controller processes are not isolated from the data key: " + err.Error() +
-				" (run `sudo hearthctl install` to update the service unit; it needs user namespaces)"
+				" (it needs user namespaces; an older service unit is refreshed automatically a few minutes after an update)"
 			log.Warn("controller isolation unavailable", "err", err)
 		} else {
 			e.sandboxHide = hide
