@@ -117,6 +117,7 @@ Each receiver is also a `Receiver` resource (`hearthctl get rcv`, `apply`, `dele
 | `receivers[].match.noResolved` | `false` | `true`: do not send `Recovered`/`*Resolved` |
 | `receivers[].repeatInterval` | `1h` | the same warning is sent again at most this often |
 | `receivers[].minInterval` | `1m` | at most one message per interval; what happens in between is batched into the next one (10s to 1h) |
+| `receivers[].telegram.topicID` | none | in a group with topics, the topic to write in |
 | `receivers[].maxPerHour` | `20` | messages in any hour; past it, events wait and go out together as one digest |
 
 `hearthctl notify "<message>"` (and the MCP tool `notifier_send`) sends a message to
@@ -142,6 +143,8 @@ long-poll request a minute while idle.
 | `allowedUsers` | required | Telegram user ids allowed to send commands; everyone else is ignored, without a reply |
 | `botTokenSecretRef` | `telegram-bot-token` | the secret with this node's bot token |
 | `reconcile` | `true` | allow `/reconcile <controller>`; read-only commands and `/check` (a dry run) are always allowed |
+| `group.chatID` | none | the one group to answer in (negative id); private chats with allowed users always work |
+| `group.topicID` | none | this node's topic, in a group with topics: answer there and in General only |
 
 Commands (also in the bot's `/` menu): `/status`, `/node`, `/ip`, `/events`,
 `/reconcile <controller>` (or tap `/reconcile_ddns`), `/check <controller>`, `/help`.
@@ -158,6 +161,19 @@ To talk to the whole fleet, create a bot per node with @BotFather, put them all 
 one Telegram group, and make each one a group admin (or turn its privacy mode off in
 BotFather) so it sees plain commands. `/status` in the group is then answered by every
 node, and `/status@aurora_bot` by one.
+
+**A group with topics scales best.** Turn on Topics in the group and give each node
+a topic, then set `group.topicID` on its bot and `topicID` on its Telegram receiver
+(the topic id is the last number of the topic's link, `t.me/c/<group>/<topic>`):
+
+- a node's alerts land in its own topic, and nodes never mix;
+- `/status` in a node's topic is answered by that node only;
+- `/status` in General is a roll call, answered by every node;
+- `/node@aurora_bot` works from anywhere in the group.
+
+Each bot has Telegram's group limit (about 20 messages a minute) to itself, and the
+notifier sends at most one message a minute per receiver, so a fleet of nodes stays
+well under it. Telegram allows about 20 bots per account.
 
 ```sh
 hearthctl auth telegram --secret telegram-bot-token   # this node's bot; lists your user id

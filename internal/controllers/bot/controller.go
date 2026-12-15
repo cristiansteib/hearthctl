@@ -253,6 +253,7 @@ func (c *controller) Start(ctx context.Context, enqueue func(runtime.Request)) e
 			c.mu.Lock()
 			c.d.Bot = "@" + me.Username
 			c.mu.Unlock()
+			c.setState(StateListening, fmt.Sprintf("listening as @%s for %d user(s)", me.Username, c.allowedCount()))
 		}
 		ups, err := tc.GetUpdates(ctx, offset, pollWait)
 		if err != nil {
@@ -320,9 +321,9 @@ func (c *controller) handle(ctx context.Context, tc telegram.Client, botName str
 	c.mu.Lock()
 	spec := c.spec
 	c.mu.Unlock()
-	cmd, arg, ok := parse(m.Text, botName)
-	if !ok {
-		return // not a command, or one for another bot
+	cmd, arg, named, ok := parseAddressed(m.Text, botName)
+	if !ok || !inScope(spec.Group, m, named) {
+		return // not a command, or one for another bot or node
 	}
 	now := time.Now()
 	allowed := m.From != nil && !m.From.IsBot && slices.Contains(spec.AllowedUsers, m.From.ID)
@@ -345,7 +346,24 @@ func (c *controller) handle(ctx context.Context, tc telegram.Client, botName str
 		reply = cut(reply, telegram.MaxText-200) // only plain text is this long
 	}
 	c.deps.Log.Info("bot: command", "command", cmd, "arg", arg)
-	if err := tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), reply, m.ID); err != nil {
+	var topic int64
+	if m.IsTopic {
+		topic = m.TopicID // answer in the topic it was asked in
+	}
+	err := tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), reply, topic, m.ID)
+	var ra interface{ RetryAfter() time.Duration }
+	if errors.As(err, &ra) && ra.RetryAfter() > 0 && ra.RetryAfter() <= 30*time.Second {
+		// Telegram's flood control (about 20 messages a minute in a group):
+		// wait as asked, once.
+		t := time.NewTimer(ra.RetryAfter())
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+			err = tc.SendMessage(ctx, fmt.Sprint(m.Chat.ID), reply, topic, m.ID)
+		}
+		t.Stop()
+	}
+	if err != nil {
 		c.deps.Log.Warn("bot: reply not sent", "err", err)
 	}
 	c.mu.Lock()
@@ -365,4 +383,18 @@ func (c *controller) allow(user int64, now time.Time) bool {
 	}
 	c.recent[user] = append(ts, now)
 	return true
+}
+
+// inScope says whether a message is for this node. Private chats always are.
+// With a group set, only that group is; in a group with topics, this node's
+// topic and General are, and another node's topic only when the command
+// names this bot.
+func inScope(g *Group, m *telegram.Message, named bool) bool {
+	if m.Chat.Type == "private" || g == nil {
+		return true
+	}
+	if m.Chat.ID != g.ChatID {
+		return false
+	}
+	return named || g.TopicID == 0 || !m.IsTopic || m.TopicID == g.TopicID
 }

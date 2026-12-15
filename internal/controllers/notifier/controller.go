@@ -385,7 +385,7 @@ func (c *controller) send(ctx context.Context, r Receiver, evs []runtime.Event) 
 		}
 		tc := telegram.Client{Token: tok, HTTP: c.http}
 		// Always one message: a backlog becomes a digest.
-		return tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.host, evs), 0)
+		return tc.SendMessage(ctx, r.Telegram.ChatID, telegramText(c.host, evs), r.Telegram.TopicID, 0)
 	case r.Webhook != nil:
 		u := r.Webhook.URL
 		if r.Webhook.URLSecretRef != "" {

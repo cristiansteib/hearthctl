@@ -74,6 +74,9 @@ type Telegram struct {
 	// BotTokenSecretRef names the stored secret holding the bot token
 	// (default telegram-bot-token).
 	BotTokenSecretRef string `yaml:"botTokenSecretRef,omitempty" json:"botTokenSecretRef,omitempty"`
+	// TopicID is the topic to write in, in a group with topics (forum): the
+	// number at the end of the topic's link (t.me/c/<group>/<topic>).
+	TopicID int64 `yaml:"topicID,omitempty" json:"topicID,omitempty"`
 }
 
 // Webhook POSTs JSON. The URL may carry a token, so it can come from a
@@ -154,6 +157,9 @@ func (r ReceiverSpec) Validate() error {
 	if t := r.Telegram; t != nil {
 		if !chatIDRe.MatchString(t.ChatID) {
 			errs = append(errs, fmt.Errorf("telegram.chatID %q: want a numeric chat id (or @channelname)", t.ChatID))
+		}
+		if t.TopicID < 0 {
+			errs = append(errs, fmt.Errorf("telegram.topicID %d: want a topic id (positive)", t.TopicID))
 		}
 		if t.BotTokenSecretRef != "" && !secretNameRe.MatchString(t.BotTokenSecretRef) {
 			errs = append(errs, fmt.Errorf("telegram.botTokenSecretRef %q: not a secret name", t.BotTokenSecretRef))
